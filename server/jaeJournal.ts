@@ -1,5 +1,5 @@
 import OpenAI from "openai";
-import { enforceReflectionRules, enforceAckRules, addsEveningTask, isOverloaded, similarStep, keepStepSize, RESEARCH, withoutInventedFeelings, withoutInventedReasons, withoutStockLines, AVOIDING, MISS, answerNamesChoice, withoutRepeatOf, isEitherOr, triggerOnlyWords, mentionsAny, flaggedResponses } from "./journalGuards";
+import { enforceReflectionRules, enforceAckRules, addsEveningTask, isOverloaded, similarStep, keepStepSize, withPriceMethod, RESEARCH, withoutInventedFeelings, withoutInventedReasons, withoutStockLines, AVOIDING, MISS, answerNamesChoice, withoutRepeatOf, isEitherOr, triggerOnlyWords, mentionsAny, flaggedResponses } from "./journalGuards";
 export { withStake, withoutEffort } from "./journalGuards";
 
 const openai = new OpenAI({
@@ -163,7 +163,7 @@ export async function generateJournalReflection(
   const theirs = [...ctx.prompts.map((p) => p.response ?? ""), ...(ctx.previousEntries ?? []).map((e) => e.answers ?? "")];
   const answers: string[] = [];
   for (const q of questions) {
-    const a = answerNamesChoice(await answerJournalQuestion(q, ctx).catch(() => ""), q);
+    const a = withPriceMethod(answerNamesChoice(await answerJournalQuestion(q, ctx).catch(() => ""), q), q);
     // The answer gets the same checks as the reflection (no invented feelings, no stock lines).
     const checked = withoutStockLines(withoutInventedFeelings(a, theirs));
     if (checked) answers.push(checked);
@@ -309,7 +309,7 @@ async function answerJournalQuestion(question: string, ctx: JournalSessionContex
     temperature: 0.4,
     max_tokens: 130,
     messages: [
-      { role: "system", content: `You are Jai, a calm, plain-spoken coach. Someone typed a direct question into their journal. Answer it in one or two short sentences, first, in plain words, from what they've told you. Answer THIS question only, not anything else they wrote. If they ask why they're doing this, answer from their own goal and reasons (never invent reasons). If it needs local or expert knowledge you can't have (a local price, medical, legal), say so plainly in the first sentence and give one concrete method (e.g. for a cleaning price: hours it takes × your hourly rate, plus supplies). If they ask what to say, give a short script in quotes. If they ask what you suggest, give ONE small, concrete suggestion that fits what they said about their day (never add to an overloaded evening)${latest ? `, no bigger than their current step ("${latest}"): same number of minutes or fewer` : ""}. Answer in the FIRST sentence with one clear answer; never turn it back into a question. ${isEitherOr(question) ? `This is an either/or question: answer by naming which one in the first words (e.g. "The phone thing is enough for now, because…"); never start with "Yes." or "No.", even if they added "yes or no".` : `If they ask yes or no, start with "Yes." or "No." and one reason;`} if it truly depends, start with "It depends on …" in one sentence instead. Never "No. It depends" or "Yes, but it depends". No praise, no Heartbeat names, no question back. Their goal: ${ctx.intention ?? "(not stated)"}.` },
+      { role: "system", content: `You are Jai, a calm, plain-spoken coach. Someone typed a direct question into their journal. Answer it in one or two short sentences, first, in plain words, from what they've told you. Answer THIS question only, not anything else they wrote. If they ask why they're doing this, answer from their own goal and reasons (never invent reasons). If it needs local or expert knowledge you can't have (a local price, medical, legal), say so plainly in the first sentence and give one concrete method (e.g. for a cleaning price: hours it takes × your hourly rate, plus supplies); this rule comes before the yes/no and "It depends" rules below. If they ask what to say, give a short script in quotes. If they ask what you suggest, give ONE small, concrete suggestion that fits what they said about their day (never add to an overloaded evening)${latest ? `, no bigger than their current step ("${latest}"): same number of minutes or fewer` : ""}. Answer in the FIRST sentence with one clear answer; never turn it back into a question. ${isEitherOr(question) ? `This is an either/or question: answer by naming which one in the first words (e.g. "The phone thing is enough for now, because…"); never start with "Yes." or "No.", even if they added "yes or no".` : `If they ask yes or no, start with "Yes." or "No." and one reason;`} if it truly depends, start with "It depends on …" in one sentence instead. Never "No. It depends" or "Yes, but it depends". No praise, no Heartbeat names, no question back. Their goal: ${ctx.intention ?? "(not stated)"}.` },
       { role: "user", content: `Their question: ${question}\nWhat they wrote today: ${said}\nEarlier: ${earlier.slice(0, 1200)}` },
     ],
   });

@@ -414,3 +414,14 @@ export const AVOIDING = /\b(watched|researched|read about|looked up|googled|scro
 export function withoutStockLines(text: string): string {
   return join(sentences(text).filter((s) => !TEMPLATES.test(s)));
 }
+
+// A local price can't be judged from here ("is $180 too low for a 3 bedroom,
+// yes or no?"). The answer says so plainly and gives one method, even when
+// the model answered "It depends on…" with no method.
+const PRICE_ASK = /\b(too (low|high|much|cheap|little)|how much (should|do|can) i charge|what (should|do) i charge|(fair|good|right) price|undercharg\w*|overcharg\w*)\b/i;
+const PRICE_CONTEXT = /\$\s?\d|\b(price|pricing|charge|rate|quote|cost)\b/i;
+const HAS_METHOD = /\b(hours?|hourly)\b[^.]*\b(rate|×|x|times)\b|\b(supplies|materials)\b/i;
+export function withPriceMethod(answer: string, question: string): string {
+  if (!PRICE_ASK.test(question) || !PRICE_CONTEXT.test(question) || HAS_METHOD.test(answer)) return answer;
+  return "I can't judge a local price from here. Work it out this way: the hours the job takes × your hourly rate, plus supplies.";
+}

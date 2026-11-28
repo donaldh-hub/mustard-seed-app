@@ -245,3 +245,19 @@ test("cleaning run: release from tonight, theme isn't just the goal, stock lines
   assert.ok(AVOIDING.test("never did the quote. watched three videos instead"));
   assert.ok(MISS.test("never did the quote"));
 });
+
+test("recap line leaves out a request to Jai with no question mark", () => {
+  assert.equal(withoutQuestions("calling back the lady who asked about a deep clean. just tell me what to say on the phone"), "calling back the lady who asked about a deep clean.");
+  assert.equal(withoutQuestions("follow through. she booked the clean for saturday"), "follow through. she booked the clean for saturday");
+});
+
+test("a local price question gets the can't-judge line and a method", async () => {
+  const { withPriceMethod } = await import("./journalGuards.ts");
+  const q = "is $180 too low for a 3 bedroom, yes or no?";
+  const out = withPriceMethod("It depends on the size of the bedrooms, the level of cleaning required, and your local market rates.", q);
+  assert.match(out, /can't judge a local price/);
+  assert.match(out, /hours .* × your hourly rate, plus supplies/);
+  const good = "I can't judge your local market, but try hours the job takes × your hourly rate, plus supplies.";
+  assert.equal(withPriceMethod(good, q), good);
+  assert.equal(withPriceMethod("No, the phone change is enough.", "is the phone thing too much?"), "No, the phone change is enough.");
+});
