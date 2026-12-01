@@ -7,7 +7,7 @@ import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  ChevronRight, CheckCircle2, Lock, Play, ArrowLeft, Loader2, AlertCircle,
+  ChevronRight, CheckCircle2, Lock, Play, ArrowLeft, Loader2, AlertCircle, Copy,
 } from "lucide-react";
 import { BillingIntervalToggle, type BillingInterval } from "@/components/BillingIntervalToggle";
 import { RebuildPurchaseCard } from "@/components/RebuildPurchaseCard";
@@ -28,6 +28,12 @@ import {
   type CharacterTrack,
   type RebuildAudioSync,
 } from "@/content/rebuildContent";
+import {
+  restoreDay7Progress,
+  buildDay7Plan,
+  day7PlanToText,
+  type Day7PlanItem,
+} from "@shared/rebuildDay7";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -40,6 +46,7 @@ type Phase =
   | "day6-character"
   | "day6-chapters"
   | "day7-stages"
+  | "day7-plan"
   | "complete";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -117,6 +124,52 @@ function JaeBubble({ text }: { text: string }) {
       <div className="bg-white rounded-2xl rounded-tl-sm p-4 border border-border/40 shadow-sm flex-1">
         <p className="text-sm text-foreground leading-relaxed">{renderInlineMarkdown(text)}</p>
       </div>
+    </div>
+  );
+}
+
+// ─── Day 7 one-page plan ──────────────────────────────────────────────────────
+
+function Day7Plan({ items }: { items: Day7PlanItem[] }) {
+  const [copied, setCopied] = useState(false);
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(day7PlanToText(items));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    } catch {
+      // Clipboard can be blocked (older browsers, some in-app webviews); the plan stays on screen.
+    }
+  }
+
+  return (
+    <div className="space-y-4" data-testid="day7-plan">
+      <div className="text-center space-y-1">
+        <h2 className="font-serif text-xl font-bold text-foreground">Your one-page plan</h2>
+        <p className="text-sm text-muted-foreground">Everything you built today, in your own words.</p>
+      </div>
+      {items.length === 0 ? (
+        <p className="text-sm text-muted-foreground text-center">We couldn't find your Day 7 answers.</p>
+      ) : (
+        <div className="bg-white rounded-2xl p-5 border border-border/40 shadow-sm space-y-4">
+          {items.map((item) => (
+            <div key={item.stageNumber} className="space-y-1" data-testid={`day7-plan-item-${item.stageNumber}`}>
+              <p className="text-xs font-bold text-primary uppercase tracking-wider">{item.label}</p>
+              <p className="text-sm text-foreground leading-relaxed whitespace-pre-line">{item.answer}</p>
+              {item.earlier && (
+                <p className="text-xs text-muted-foreground leading-relaxed">Earlier this week: {item.earlier}</p>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {items.length > 0 && (
+        <Button variant="outline" className="w-full rounded-xl h-11" onClick={handleCopy} data-testid="day7-plan-copy">
+          <Copy className="w-4 h-4 mr-2" />
+          {copied ? "Copied" : "Copy my plan"}
+        </Button>
+      )}
     </div>
   );
 }
@@ -201,6 +254,7 @@ export default function SevenDayRebuild() {
     setChapterJaeReplies([]);
     setDay7StageIndex(0);
     setDay7Memory({});
+    setDay7StagesCompleted({});
     setMemoryData({});
 
     // Determine starting phase
@@ -213,11 +267,14 @@ export default function SevenDayRebuild() {
       setPhase("video");
     }
 
-    // Restore Day 7 stage progress
-    if (n === 7 && inst.day7Stages) {
-      setDay7StagesCompleted(inst.day7Stages);
-      const nextStage = DAY7_STAGES.findIndex((s) => !inst.day7Stages[s.stageNumber]);
-      setDay7StageIndex(nextStage >= 0 ? nextStage : DAY7_STAGES.length);
+    // Restore Day 7 progress: saved stage answers AND which stages are done.
+    // Without the answers, the next save would overwrite the stages already finished.
+    if (n === 7) {
+      const restored = restoreDay7Progress(DAY7_STAGES, inst);
+      setDay7Memory(restored.day7Memory);
+      setDay7StagesCompleted(restored.stagesCompleted);
+      setDay7StageIndex(restored.nextStageIndex);
+      setMemoryData((inst.memoryData as Record<string, any>) ?? {});
     }
 
     // Restore Day 6 character track
@@ -265,10 +322,11 @@ export default function SevenDayRebuild() {
       await api.rebuildComplete(userId, currentInstanceNum!, { memoryData: finalMemory });
       queryClient.invalidateQueries({ queryKey: ["rebuild", userId] });
 
-      // [FLAGGED] Subscription paywall appears immediately after Day 7 closing message.
-      // Default: set view to "subscription" after Day 7. Move this block to change placement.
+      // [FLAGGED] After Day 7 the buyer sees their one-page plan first, then
+      // "Continue" opens the subscription screen. Move setView("subscription")
+      // (in the day7-plan phase below) to change placement.
       if (currentInstanceNum === 7) {
-        setView("subscription");
+        setPhase("day7-plan");
       } else {
         setPhase("complete");
       }
@@ -594,6 +652,10 @@ export default function SevenDayRebuild() {
   const isPractice = currentConfig.type === "practice";
   const isIntegration = currentConfig.type === "integration";
 
+  const day7PlanItems = isIntegration
+    ? buildDay7Plan(DAY7_STAGES, day7Memory, priorMemory)
+    : [];
+
   const allAnswered = currentConfig.questions.slice(0, 3).every(
     (q) => (responses[q] ?? "").trim().length > 1
   );
@@ -627,7 +689,15 @@ export default function SevenDayRebuild() {
             {phase === "welcome-back" && (
               <div className="space-y-5">
                 <JaeBubble text={`Welcome back — good to see you. You're picking up right where you left off, with ${currentConfig.title}. Life happens, and that's exactly what this is built for. No catching up to do, no penalty for the gap. Let's keep going.`} />
-                <Button className="w-full rounded-xl h-12" onClick={() => setPhase("video")}>
+                <Button
+                  className="w-full rounded-xl h-12"
+                  onClick={() => {
+                    // A finished day reopens on its done screen (Day 7: the plan), not a re-run
+                    // that would save over the answers already given.
+                    const inst = instances.find((i) => i.instanceNumber === currentInstanceNum);
+                    setPhase(inst?.status === "completed" ? "complete" : "video");
+                  }}
+                >
                   Continue <ChevronRight className="w-4 h-4 ml-1" />
                 </Button>
               </div>
@@ -818,10 +888,9 @@ export default function SevenDayRebuild() {
             {phase === "day7-stages" && (() => {
               if (day7StageIndex >= DAY7_STAGES.length) {
                 return (
-                  <div className="space-y-5 text-center py-6">
+                  <div className="space-y-5 py-6">
                     <CheckCircle2 className="w-14 h-14 text-primary mx-auto" />
-                    <h2 className="font-serif text-xl font-bold">Your plan is built.</h2>
-                    <p className="text-sm text-muted-foreground leading-relaxed">Every stage complete. You have something concrete to carry forward.</p>
+                    <Day7Plan items={day7PlanItems} />
                     <Button className="w-full rounded-xl h-12" disabled={saving} onClick={() => handleComplete()}>
                       {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
                       Finish the Rebuild <ChevronRight className="w-4 h-4 ml-1" />
@@ -889,8 +958,29 @@ export default function SevenDayRebuild() {
               );
             })()}
 
+            {/* ── Day 7: the one-page plan, right after the last stage ── */}
+            {phase === "day7-plan" && (
+              <div className="space-y-5 py-6">
+                <CheckCircle2 className="w-14 h-14 text-primary mx-auto" />
+                <Day7Plan items={day7PlanItems} />
+                <Button className="w-full rounded-xl h-12" onClick={() => setView("subscription")}>
+                  Continue <ChevronRight className="w-4 h-4 ml-1" />
+                </Button>
+              </div>
+            )}
+
+            {/* ── Day 7 revisited after finishing: show the plan again ── */}
+            {phase === "complete" && isIntegration && (
+              <div className="space-y-5 py-6">
+                <Day7Plan items={day7PlanItems} />
+                <Button className="w-full rounded-xl h-12" onClick={() => { setView("overview"); setCurrentInstanceNum(null); }}>
+                  Back to overview <ChevronRight className="w-4 h-4 ml-1" />
+                </Button>
+              </div>
+            )}
+
             {/* ── Instance complete ── */}
-            {phase === "complete" && (
+            {phase === "complete" && !isIntegration && (
               <div className="space-y-5 text-center py-6">
                 <CheckCircle2 className="w-14 h-14 text-primary mx-auto" />
                 <div className="space-y-2">
