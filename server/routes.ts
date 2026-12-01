@@ -35,6 +35,7 @@ import { classifyMultipleActions, aggregateClassifications, computeWaterFromAP, 
 import { processRewardTransaction, REWARD_CONFIG, type RewardActionType, type RewardResult } from "./rewardEngine";
 import { analyzePhoto, type VisionAnalysisResult } from "./visionAnalysis";
 import { assessments, insertGoalSchema } from "@shared/schema";
+import { mergeRebuildMemory } from "@shared/rebuildDay7";
 import type { InsertAssessment, Assessment, Goal, RebuildInstance, Entry, User, SafetyThreadMessage, SafetyTier, GroundingJournalEntry } from "@shared/schema";
 import { deriveEffectiveState, isPremium, getSubscriptionBadge, getTrialDaysRemaining, getFeatureLimits, validateReceiptUpdate, computeStateTransition } from "./subscriptionEngine";
 import { getSubscriptionPeriodEnd, getInvoiceSubscriptionId } from "./stripeShapes";
@@ -4265,8 +4266,8 @@ export async function registerRoutes(
         const allDone = [0, 1, 2, 3, 4, 5].every((n) => (day7Stages as any)[n] === true);
         if (!allDone) {
           await storage.updateRebuildInstance(userId, instanceNumber, {
-            memoryData: memoryData ?? instance.memoryData,
-            day7Stages,
+            memoryData: mergeRebuildMemory(instanceNumber, instance.memoryData, memoryData),
+            day7Stages: { ...((instance.day7Stages as Record<string, any>) ?? {}), ...day7Stages },
           });
           return res.json({ completed: false, nextUnlocksAt: null });
         }
@@ -4275,7 +4276,7 @@ export async function registerRoutes(
       await storage.updateRebuildInstance(userId, instanceNumber, {
         status: "completed",
         completedAt: new Date(),
-        memoryData: memoryData ?? instance.memoryData,
+        memoryData: mergeRebuildMemory(instanceNumber, instance.memoryData, memoryData),
         day7Stages: day7Stages ?? instance.day7Stages,
       });
 
