@@ -26,6 +26,7 @@ import {
   WELCOME_BACK_GAP_HOURS,
   SUBSCRIPTION_NUDGE_INSTANCES,
   type CharacterTrack,
+  type RebuildAudioSync,
 } from "@/content/rebuildContent";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
