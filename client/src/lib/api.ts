@@ -200,7 +200,16 @@ export const api = {
     fetchJson<any>(`/users/${userId}/grounding-journal/complete`, { method: "POST" }),
 
   getRebuild: (userId: string) =>
-    fetchJson<{ instances: any[]; hasPaidRebuild: boolean; hasCompletedRebuild: boolean; lastRebuildActivityAt: string | null }>(`/users/${userId}/rebuild`),
+    fetchJson<{
+      instances: any[];
+      hasPaidRebuild: boolean;
+      hasCompletedRebuild: boolean;
+      lastRebuildActivityAt: string | null;
+      unlockHours: number;
+      locked: { instanceNumber: number } | null;
+      unlocksAt: string | null;
+      canSkipWait: boolean;
+    }>(`/users/${userId}/rebuild`),
   rebuildReflect: (
     userId: string,
     instanceNumber: number,

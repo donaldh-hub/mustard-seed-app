@@ -376,10 +376,6 @@ export const REBUILD_AUDIO_SYNC: Record<number, RebuildAudioSync> = {
   7: timedSync("day7", 7, DAY7_SLIDES), // video 97s vs narration 72.5s, comfortable margin
 };
 
-export const DAY4_STORYBOARD_IMAGES = Array.from({ length: 12 }, (_, i) =>
-  `/rebuild-assets/day4/storyboard/${String(i + 1).padStart(2, "0")}.png`
-);
-
 // ── Jai check-in follow-up question bank ─────────────────────────────────────
 // 8 candidate follow-ups per instance, matched to that day's ACTUAL heartbeat
 // and saved memory fields (not the old five-heartbeat-assessment mapping).

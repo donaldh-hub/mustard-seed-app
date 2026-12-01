@@ -64,6 +64,16 @@ function instanceHasGap(lastActivityAt: string | null): boolean {
   return gapMs > WELCOME_BACK_GAP_HOURS * 60 * 60 * 1000;
 }
 
+// "Opens in 6h" / "Opens in 20m" / "Opens soon" for a still-locked day's card.
+function formatUnlockWait(unlocksAt: string): string {
+  const ms = new Date(unlocksAt).getTime() - Date.now();
+  if (ms <= 0) return "Opens soon";
+  const hours = Math.ceil(ms / (60 * 60 * 1000));
+  if (hours >= 1) return `Opens in ${hours}h`;
+  const minutes = Math.max(1, Math.ceil(ms / (60 * 1000)));
+  return `Opens in ${minutes}m`;
+}
+
 function injectMemory(question: string, priorMemory: Record<string, any>): string {
   return question
     .replace("{day1Why}", priorMemory.whyStatement ?? "your stated why")
@@ -595,6 +605,8 @@ export default function SevenDayRebuild() {
               const isLocked = status === "locked";
               const isComplete = status === "completed";
               const isActive = status === "unlocked" || status === "in_progress";
+              const waitingOnTimer = isLocked && rebuildData?.locked?.instanceNumber === config.instanceNumber && !!rebuildData?.unlocksAt;
+              const statusLabel = waitingOnTimer ? formatUnlockWait(rebuildData!.unlocksAt!) : STATUS_LABEL[status];
 
               return (
                 <motion.button
@@ -630,7 +642,7 @@ export default function SevenDayRebuild() {
                       <span className={`text-xs font-medium ${
                         isComplete ? "text-primary" : isActive ? "text-[#8a6f1f]" : "text-muted-foreground"
                       }`}>
-                        {STATUS_LABEL[status]}
+                        {statusLabel}
                       </span>
                       {isLocked && <Lock className="w-3.5 h-3.5 text-muted-foreground" />}
                       {!isLocked && <ChevronRight className="w-4 h-4 text-muted-foreground" />}
