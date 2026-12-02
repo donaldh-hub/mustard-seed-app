@@ -34,6 +34,10 @@ import {
   day7PlanToText,
   type Day7PlanItem,
 } from "@shared/rebuildDay7";
+import {
+  carriedStepFromPreviousDay,
+  type RebuildSessionState,
+} from "@shared/rebuildSession";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -41,7 +45,11 @@ type View = "overview" | "instance" | "subscription";
 type Phase =
   | "welcome-back"
   | "video"
-  | "jai"
+  | "morning"
+  | "day1-bridge"
+  | "morning-complete"
+  | "afternoon"
+  | "day6-bridge"
   | "day5-followup"
   | "day6-character"
   | "day6-chapters"
@@ -72,6 +80,14 @@ function formatUnlockWait(unlocksAt: string): string {
   if (hours >= 1) return `Opens in ${hours}h`;
   const minutes = Math.max(1, Math.ceil(ms / (60 * 1000)));
   return `Opens in ${minutes}m`;
+}
+
+// The user's local calendar date (YYYY-MM-DD), for saving a Rebuild session
+// to Memory/Calendar on the day it actually happened for them, not UTC's.
+function localDateString(): string {
+  const d = new Date();
+  const tzOffsetMs = d.getTimezoneOffset() * 60000;
+  return new Date(d.getTime() - tzOffsetMs).toISOString().slice(0, 10);
 }
 
 function injectMemory(question: string, priorMemory: Record<string, any>): string {
@@ -134,6 +150,49 @@ function JaeBubble({ text }: { text: string }) {
       <div className="bg-white rounded-2xl rounded-tl-sm p-4 border border-border/40 shadow-sm flex-1">
         <p className="text-sm text-foreground leading-relaxed">{renderInlineMarkdown(text)}</p>
       </div>
+    </div>
+  );
+}
+
+// ─── Answer box for Jai's trailing question ──────────────────────────────────
+// Every question Jai asks gets a bound answer box, and the answer is
+// acknowledged (a short static line — no extra model round-trip) and saved
+// before the user can continue.
+
+function FollowUpBox({
+  question, value, onChange, acknowledged, onAcknowledge, onContinue, saving, continueLabel,
+}: {
+  question: string;
+  value: string;
+  onChange: (v: string) => void;
+  acknowledged: boolean;
+  onAcknowledge: () => void;
+  onContinue: () => void;
+  saving: boolean;
+  continueLabel: string;
+}) {
+  return (
+    <div className="space-y-3">
+      <p className="text-sm font-medium text-primary px-1">{question}</p>
+      <Textarea
+        placeholder="Your answer..."
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        disabled={acknowledged}
+        className="resize-none rounded-xl min-h-[80px]"
+      />
+      {acknowledged && (
+        <p className="text-xs text-muted-foreground px-1 italic">Noted — thank you for answering.</p>
+      )}
+      <Button
+        className="w-full rounded-xl h-12"
+        disabled={saving || (!acknowledged && !value.trim())}
+        onClick={acknowledged ? onContinue : onAcknowledge}
+      >
+        {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
+        {acknowledged ? continueLabel : "Save my answer"}
+        <ChevronRight className="w-4 h-4 ml-1" />
+      </Button>
     </div>
   );
 }
@@ -211,6 +270,11 @@ export default function SevenDayRebuild() {
   const hasPaidRebuild = !!rebuildData?.hasPaidRebuild;
   const confirmingPurchase = returnedFromPurchase && !purchasePollExpired && !hasPaidRebuild;
   const purchaseNotYetConfirmed = returnedFromPurchase && purchasePollExpired && !hasPaidRebuild;
+  // Finding: no confirmation after returning from checkout. Once the webhook
+  // lands and hasPaidRebuild flips true, say so plainly instead of just
+  // silently swapping the purchase card for the day list.
+  const [purchaseConfirmedDismissed, setPurchaseConfirmedDismissed] = useState(false);
+  const purchaseJustConfirmed = returnedFromPurchase && hasPaidRebuild && !purchaseConfirmedDismissed;
 
   const [view, setView] = useState<View>("overview");
   const [currentInstanceNum, setCurrentInstanceNum] = useState<number | null>(null);
@@ -221,6 +285,19 @@ export default function SevenDayRebuild() {
   const [jaeReply, setJaeReply] = useState<any>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Every Jai question gets a bound, acknowledged answer box.
+  const [followUpAnswer, setFollowUpAnswer] = useState("");
+  const [followUpAcknowledged, setFollowUpAcknowledged] = useState(false);
+
+  // Instances 1-5: morning/afternoon session state for the CURRENT instance.
+  const [sessionState, setSessionState] = useState<RebuildSessionState>({});
+  const [stepStatus, setStepStatus] = useState<"yes" | "partly" | "not_yet" | null>(null);
+  const [whatGotInTheWay, setWhatGotInTheWay] = useState("");
+
+  // Day 1 bridge: Jai's draft Why Statement, editable before confirming.
+  const [whyBridgeDraft, setWhyBridgeDraft] = useState("");
+  const [whyBridgeEdited, setWhyBridgeEdited] = useState("");
 
   // Day 6
   const [characterTrack, setCharacterTrack] = useState<CharacterTrack>("neutral");
@@ -266,13 +343,25 @@ export default function SevenDayRebuild() {
     setDay7Memory({});
     setDay7StagesCompleted({});
     setMemoryData({});
+    setFollowUpAnswer("");
+    setFollowUpAcknowledged(false);
+    setStepStatus(null);
+    setWhatGotInTheWay("");
+    setWhyBridgeDraft("");
+    setWhyBridgeEdited("");
+    const instSessionState = (inst.sessionState as RebuildSessionState) ?? {};
+    setSessionState(instSessionState);
 
     // Determine starting phase
     const hasGap = instanceHasGap(lastActivityAt);
-    if (hasGap && (inst.status === "in_progress" || inst.status === "completed")) {
-      setPhase("welcome-back");
-    } else if (inst.status === "completed") {
+    if (inst.status === "completed") {
       setPhase("complete");
+    } else if (hasGap && inst.status === "in_progress") {
+      setPhase("welcome-back");
+    } else if (instSessionState.morningDone && !instSessionState.afternoonDone) {
+      // Morning's already done (today or an earlier sitting) — resume at the
+      // afternoon check-in instead of re-running the video/morning questions.
+      setPhase("afternoon");
     } else {
       setPhase("video");
     }
@@ -293,30 +382,158 @@ export default function SevenDayRebuild() {
     }
   }
 
-  // ── Submit Jai questions (instances 1–5) ──────────────────────────────────
+  // ── Morning session: submit the day's 3 questions (instances 1–5) ────────
+  // Day 1 is special: instead of a normal Jai reply, the three answers go
+  // into the Day 1 bridge (draft Why Statement) first.
 
-  async function handleReflect() {
+  async function handleMorningReflect() {
     if (!userId || !currentConfig || saving) return;
     setSaving(true);
     setError(null);
     try {
-      const prompts = currentConfig.questions.map((q) => ({
+      const prompts = currentConfig.questions.slice(0, 3).map((q) => ({
         prompt: q,
         response: responses[q] ?? "",
       }));
-
-      const { jae } = await api.rebuildReflect(userId, currentInstanceNum!, { prompts });
-      setJaeReply(jae);
-
-      // Save user responses to memory
       const newMemory: Record<string, any> = {};
       currentConfig.memoryFields.forEach((field, i) => {
         newMemory[field] = prompts[i]?.response ?? "";
       });
+
+      if (currentInstanceNum === 1) {
+        const { draftWhyStatement } = await api.rebuildWhyBridgeDraft(userId, {
+          goalStatement: responses[currentConfig.questions[0]] ?? "",
+          whyStatement: responses[currentConfig.questions[1]] ?? "",
+          identityStatement: responses[currentConfig.questions[2]] ?? "",
+        });
+        setWhyBridgeDraft(draftWhyStatement);
+        setWhyBridgeEdited(draftWhyStatement);
+        setMemoryData(newMemory);
+        setPhase("day1-bridge");
+        return;
+      }
+
+      const { jae } = await api.rebuildReflect(userId, currentInstanceNum!, { prompts, session: "morning" });
+      setJaeReply(jae);
+      setFollowUpAnswer("");
+      setFollowUpAcknowledged(false);
       if (currentInstanceNum === 5) newMemory.followUpStatus = "pending";
       setMemoryData(newMemory);
     } catch {
       setError("Something went wrong. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  // ── Day 1 bridge: confirm/edit the draft Why Statement, then get Jai's ───
+  // actual morning reply (recognize + connect + name the Heartbeat + a step).
+
+  async function handleConfirmWhyBridge() {
+    if (!userId || !currentConfig || saving || !whyBridgeEdited.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const confirmed = whyBridgeEdited.trim();
+      await api.rebuildWhyBridgeConfirm(userId, confirmed);
+      setMemoryData((m) => ({ ...m, confirmedWhyStatement: confirmed }));
+
+      const prompts = currentConfig.questions.slice(0, 3).map((q) => ({
+        prompt: q,
+        response: responses[q] ?? "",
+      }));
+      const { jae } = await api.rebuildReflect(userId, 1, { prompts, session: "morning" });
+      setJaeReply(jae);
+      setFollowUpAnswer("");
+      setFollowUpAcknowledged(false);
+      setPhase("morning");
+    } catch {
+      setError("Something went wrong. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  // ── Morning session: close out, save, and either go to the afternoon ─────
+  // check-in now or let the user come back to it later (resumed automatically
+  // by enterInstance via sessionState.morningDone).
+
+  async function handleMorningComplete() {
+    if (!userId || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const finalMemory = {
+        ...memoryData,
+        ...(followUpAnswer.trim() ? { morningFollowUpAnswer: followUpAnswer.trim() } : {}),
+      };
+      const result = await api.rebuildComplete(userId, currentInstanceNum!, {
+        memoryData: finalMemory,
+        session: "morning",
+        sessionReflection: jaeReply?.reflection ?? "",
+        sessionStep: jaeReply?.step ?? "",
+        localDate: localDateString(),
+      });
+      setSessionState((result.sessionState as RebuildSessionState) ?? {});
+      queryClient.invalidateQueries({ queryKey: ["rebuild", userId] });
+      setJaeReply(null);
+      setResponses({});
+      setPhase("morning-complete");
+    } catch {
+      setError("Could not save progress. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  // ── Afternoon session: step check-in, then Jai's close-out reflection ────
+
+  async function handleAfternoonReflect() {
+    if (!userId || !currentInstanceNum || saving || !stepStatus) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const prompts = [
+        { prompt: "Did you do this morning's step?", response: stepStatus },
+        ...(whatGotInTheWay.trim() ? [{ prompt: "What got in the way?", response: whatGotInTheWay.trim() }] : []),
+      ];
+      const { jae } = await api.rebuildReflect(userId, currentInstanceNum, {
+        prompts,
+        session: "afternoon",
+        morningStep: sessionState.morningStep ?? "",
+        stepStatus,
+        whatGotInTheWay: whatGotInTheWay.trim() || undefined,
+      });
+      setJaeReply(jae);
+    } catch {
+      setError("Something went wrong. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleAfternoonComplete() {
+    if (!userId || !currentInstanceNum || saving || !stepStatus) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const result = await api.rebuildComplete(userId, currentInstanceNum, {
+        memoryData,
+        session: "afternoon",
+        sessionReflection: jaeReply?.reflection ?? "",
+        sessionStep: jaeReply?.step ?? "",
+        stepStatus,
+        whatGotInTheWay: whatGotInTheWay.trim() || undefined,
+        localDate: localDateString(),
+      });
+      setSessionState((result.sessionState as RebuildSessionState) ?? {});
+      queryClient.invalidateQueries({ queryKey: ["rebuild", userId] });
+      if (currentInstanceNum === 5) {
+        setMemoryData((m) => ({ ...m, followUpStatus: "pending" }));
+      }
+      setPhase("complete");
+    } catch {
+      setError("Could not save progress. Please try again.");
     } finally {
       setSaving(false);
     }
@@ -367,7 +584,7 @@ export default function SevenDayRebuild() {
         setChapterIndex((i) => i + 1);
       } else {
         // All chapters done — move to bridge question
-        setPhase("jai");
+        setPhase("day6-bridge");
       }
     } catch {
       setError("Something went wrong. Please try again.");
@@ -390,6 +607,8 @@ export default function SevenDayRebuild() {
         characterTrack,
       });
       setJaeReply(jae);
+      setFollowUpAnswer("");
+      setFollowUpAcknowledged(false);
       setMemoryData({
         characterTrack,
         chapterAnswers: JORDAN_CHAPTERS.map((_, i) => responses[`chapter-${i}`] ?? ""),
@@ -551,6 +770,23 @@ export default function SevenDayRebuild() {
             <OverviewVideo />
           )}
 
+          {purchaseJustConfirmed && (
+            <div className="flex items-start gap-2 p-3 rounded-xl bg-emerald-50 border border-emerald-200" data-testid="rebuild-purchase-confirmed">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <div className="flex-1">
+                <p className="text-xs font-medium text-emerald-800">You're in — payment confirmed.</p>
+                <p className="text-xs text-emerald-700/80 mt-0.5">Day 1 is ready whenever you are.</p>
+              </div>
+              <button
+                onClick={() => setPurchaseConfirmedDismissed(true)}
+                className="text-emerald-700/50 hover:text-emerald-900 text-sm leading-none px-1"
+                aria-label="Dismiss"
+              >
+                ×
+              </button>
+            </div>
+          )}
+
           {purchaseNotYetConfirmed && (
             <div className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-200" data-testid="rebuild-purchase-delayed">
               <AlertCircle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
@@ -664,6 +900,13 @@ export default function SevenDayRebuild() {
   const isPractice = currentConfig.type === "practice";
   const isIntegration = currentConfig.type === "integration";
 
+  // What yesterday afternoon's step was, if there was one — shown at the top
+  // of this morning's questions, in past framing.
+  const previousInstanceSessionState = instances.find(
+    (i) => i.instanceNumber === (currentInstanceNum ?? 0) - 1
+  )?.sessionState as RebuildSessionState | undefined;
+  const carriedStep = carriedStepFromPreviousDay(previousInstanceSessionState);
+
   const day7PlanItems = isIntegration
     ? buildDay7Plan(DAY7_STAGES, day7Memory, priorMemory)
     : [];
@@ -705,9 +948,17 @@ export default function SevenDayRebuild() {
                   className="w-full rounded-xl h-12"
                   onClick={() => {
                     // A finished day reopens on its done screen (Day 7: the plan), not a re-run
-                    // that would save over the answers already given.
+                    // that would save over the answers already given. A day whose morning is
+                    // done but afternoon isn't resumes at the afternoon check-in, not the video.
                     const inst = instances.find((i) => i.instanceNumber === currentInstanceNum);
-                    setPhase(inst?.status === "completed" ? "complete" : "video");
+                    const state = (inst?.sessionState as RebuildSessionState) ?? {};
+                    setPhase(
+                      inst?.status === "completed"
+                        ? "complete"
+                        : state.morningDone && !state.afternoonDone
+                        ? "afternoon"
+                        : "video"
+                    );
                   }}
                 >
                   Continue <ChevronRight className="w-4 h-4 ml-1" />
@@ -723,13 +974,13 @@ export default function SevenDayRebuild() {
                   url={currentConfig.videoUrl}
                   audioSync={currentConfig.videoHasEmbeddedAudio ? undefined : REBUILD_AUDIO_SYNC[currentConfig.instanceNumber]}
                   hasEmbeddedAudio={currentConfig.videoHasEmbeddedAudio}
-                  onReady={() => setPhase(isPractice ? "day6-character" : isIntegration ? "day7-stages" : "jai")}
+                  onReady={() => setPhase(isPractice ? "day6-character" : isIntegration ? "day7-stages" : "morning")}
                   comingSoonText="Video coming soon — slide deck is being recorded."
                   skipLabel="Skip to Jai conversation"
                 />
                 <Button
                   className="w-full rounded-xl h-12"
-                  onClick={() => setPhase(isPractice ? "day6-character" : isIntegration ? "day7-stages" : "jai")}
+                  onClick={() => setPhase(isPractice ? "day6-character" : isIntegration ? "day7-stages" : "morning")}
                 >
                   {isPractice ? "Choose Jordan's look →" : isIntegration ? "Start building your plan →" : "I'm ready — talk to Jai"}
                   <ChevronRight className="w-4 h-4 ml-1" />
@@ -812,69 +1063,40 @@ export default function SevenDayRebuild() {
               );
             })()}
 
-            {/* ── Jai conversation (instances 1–5 + Day 6 bridge) ── */}
-            {phase === "jai" && (
+            {/* ── Morning session (instances 1–5) ── */}
+            {phase === "morning" && (
               <div className="space-y-5">
                 {!jaeReply ? (
-                  <>
-                    {/* Day 6 bridge question */}
-                    {isPractice ? (
-                      <div className="space-y-4">
-                        <JaeBubble text="You've followed Jordan through all four chapters. Now one question — this one's about you." />
-                        <div className="space-y-2">
-                          <label className="text-sm font-medium text-foreground">
-                            {currentConfig.questions[4]}
-                          </label>
-                          <Textarea
-                            placeholder="Be honest..."
-                            value={responses[currentConfig.questions[4]] ?? ""}
-                            onChange={(e) => setResponses((r) => ({ ...r, [currentConfig.questions[4]]: e.target.value }))}
-                            className="resize-none rounded-xl min-h-[90px]"
-                          />
-                        </div>
-                        {error && <p className="text-sm text-red-500 flex items-center gap-1"><AlertCircle className="w-4 h-4" />{error}</p>}
-                        <Button
-                          className="w-full rounded-xl h-12"
-                          disabled={!(responses[currentConfig.questions[4]] ?? "").trim() || saving}
-                          onClick={handleDay6BridgeSubmit}
-                        >
-                          {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
-                          Save & Hear from Jai <ChevronRight className="w-4 h-4 ml-1" />
-                        </Button>
-                      </div>
-                    ) : (
-                      // Instances 1–5: all 3 questions at once
-                      <div className="space-y-5">
-                        {currentConfig.questions.map((q, i) => (
-                          <div key={i} className="space-y-2">
-                            <label className="text-sm font-medium text-foreground leading-snug">{q}</label>
-                            <Textarea
-                              placeholder="Take your time..."
-                              value={responses[q] ?? ""}
-                              onChange={(e) => setResponses((r) => ({ ...r, [q]: e.target.value }))}
-                              className="resize-none rounded-xl min-h-[85px]"
-                            />
-                          </div>
-                        ))}
-                        {error && <p className="text-sm text-red-500 flex items-center gap-1"><AlertCircle className="w-4 h-4" />{error}</p>}
-                        <Button
-                          className="w-full rounded-xl h-12"
-                          disabled={!allAnswered || saving}
-                          onClick={handleReflect}
-                        >
-                          {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
-                          Save & Hear from Jai <ChevronRight className="w-4 h-4 ml-1" />
-                        </Button>
-                      </div>
+                  <div className="space-y-5">
+                    {carriedStep && (
+                      <JaeBubble text={`Yesterday afternoon you planned: "${carriedStep}" — keep that in mind as you answer today's questions.`} />
                     )}
-                  </>
+                    {currentConfig.questions.slice(0, 3).map((q, i) => (
+                      <div key={i} className="space-y-2">
+                        <label className="text-sm font-medium text-foreground leading-snug">{q}</label>
+                        <Textarea
+                          placeholder="Take your time..."
+                          value={responses[q] ?? ""}
+                          onChange={(e) => setResponses((r) => ({ ...r, [q]: e.target.value }))}
+                          className="resize-none rounded-xl min-h-[85px]"
+                        />
+                      </div>
+                    ))}
+                    {error && <p className="text-sm text-red-500 flex items-center gap-1"><AlertCircle className="w-4 h-4" />{error}</p>}
+                    <Button
+                      className="w-full rounded-xl h-12"
+                      disabled={!allAnswered || saving}
+                      onClick={handleMorningReflect}
+                    >
+                      {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
+                      {currentInstanceNum === 1 ? "Save & Continue" : "Save & Hear from Jai"}
+                      <ChevronRight className="w-4 h-4 ml-1" />
+                    </Button>
+                  </div>
                 ) : (
-                  // Jai has responded
+                  // Jai has responded — this morning's reflection, the Heartbeat, and one step.
                   <div className="space-y-5">
                     <JaeBubble text={jaeReply.reflection ?? ""} />
-                    {jaeReply.followUpQuestion && (
-                      <p className="text-sm font-medium text-primary px-1">{jaeReply.followUpQuestion}</p>
-                    )}
                     {/* Day 5 breadcrumb nudge */}
                     {isCourage && jaeReply.breadcrumb && (
                       <div className="bg-[#1a3a2a]/5 rounded-xl p-4 border border-[#1a3a2a]/10">
@@ -882,15 +1104,189 @@ export default function SevenDayRebuild() {
                       </div>
                     )}
                     {error && <p className="text-sm text-red-500 flex items-center gap-1"><AlertCircle className="w-4 h-4" />{error}</p>}
+                    {jaeReply.followUpQuestion ? (
+                      <FollowUpBox
+                        question={jaeReply.followUpQuestion}
+                        value={followUpAnswer}
+                        onChange={setFollowUpAnswer}
+                        acknowledged={followUpAcknowledged}
+                        onAcknowledge={() => setFollowUpAcknowledged(true)}
+                        onContinue={handleMorningComplete}
+                        saving={saving}
+                        continueLabel="Continue"
+                      />
+                    ) : (
+                      <Button className="w-full rounded-xl h-12" disabled={saving} onClick={handleMorningComplete}>
+                        {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
+                        Continue <ChevronRight className="w-4 h-4 ml-1" />
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* ── Day 1 bridge: confirm/edit the draft Why Statement ── */}
+            {phase === "day1-bridge" && (
+              <div className="space-y-5">
+                <JaeBubble text="Here's how I'd put your goal, your why, and who you're becoming into one statement — in your own words. Change anything that doesn't sound like you yet." />
+                <div className="space-y-2">
+                  <label className="text-sm font-medium text-foreground">Your Why Statement</label>
+                  <Textarea
+                    value={whyBridgeEdited}
+                    onChange={(e) => setWhyBridgeEdited(e.target.value)}
+                    className="resize-none rounded-xl min-h-[110px]"
+                  />
+                </div>
+                {error && <p className="text-sm text-red-500 flex items-center gap-1"><AlertCircle className="w-4 h-4" />{error}</p>}
+                <Button
+                  className="w-full rounded-xl h-12"
+                  disabled={!whyBridgeEdited.trim() || saving}
+                  onClick={handleConfirmWhyBridge}
+                >
+                  {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
+                  Confirm & Continue <ChevronRight className="w-4 h-4 ml-1" />
+                </Button>
+              </div>
+            )}
+
+            {/* ── Morning complete: continue now, or come back this afternoon ── */}
+            {phase === "morning-complete" && (
+              <div className="space-y-5 text-center py-6">
+                <CheckCircle2 className="w-14 h-14 text-primary mx-auto" />
+                <div className="space-y-2">
+                  <h2 className="font-serif text-xl font-bold text-foreground">This morning's session — done.</h2>
+                  <p className="text-sm text-muted-foreground">
+                    Come back this afternoon for a quick check-in on today's step.
+                  </p>
+                </div>
+                <Button className="w-full rounded-xl h-12" onClick={() => setPhase("afternoon")}>
+                  Continue to this afternoon's check-in <ChevronRight className="w-4 h-4 ml-1" />
+                </Button>
+                <button
+                  className="text-sm text-muted-foreground hover:text-foreground"
+                  onClick={() => { setView("overview"); setCurrentInstanceNum(null); }}
+                >
+                  Back to overview — I'll come back this afternoon
+                </button>
+              </div>
+            )}
+
+            {/* ── Afternoon session (instances 1–5): step check-in, then close-out ── */}
+            {phase === "afternoon" && (
+              <div className="space-y-5">
+                {!stepStatus ? (
+                  <div className="space-y-4">
+                    <JaeBubble
+                      text={
+                        sessionState.morningStep
+                          ? `This morning you planned: "${sessionState.morningStep}" — did you do it?`
+                          : "Did you do this morning's step?"
+                      }
+                    />
+                    <div className="flex gap-2">
+                      {([
+                        { v: "yes", label: "Yes" },
+                        { v: "partly", label: "Partly" },
+                        { v: "not_yet", label: "Not yet" },
+                      ] as const).map((o) => (
+                        <Button
+                          key={o.v}
+                          variant="outline"
+                          className="flex-1 rounded-xl h-12"
+                          onClick={() => setStepStatus(o.v)}
+                        >
+                          {o.label}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                ) : !jaeReply ? (
+                  <div className="space-y-4">
+                    {(stepStatus === "partly" || stepStatus === "not_yet") && (
+                      <div className="space-y-2">
+                        <label className="text-sm font-medium text-foreground">What got in the way?</label>
+                        <Textarea
+                          placeholder="Be honest..."
+                          value={whatGotInTheWay}
+                          onChange={(e) => setWhatGotInTheWay(e.target.value)}
+                          className="resize-none rounded-xl min-h-[85px]"
+                        />
+                      </div>
+                    )}
+                    {error && <p className="text-sm text-red-500 flex items-center gap-1"><AlertCircle className="w-4 h-4" />{error}</p>}
                     <Button
                       className="w-full rounded-xl h-12"
-                      disabled={saving}
-                      onClick={() => handleComplete()}
+                      disabled={saving || ((stepStatus === "partly" || stepStatus === "not_yet") && !whatGotInTheWay.trim())}
+                      onClick={handleAfternoonReflect}
                     >
                       {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
-                      {currentInstanceNum === 6 ? "Day 6 Complete" : `Day ${currentInstanceNum} Complete`}
+                      Continue <ChevronRight className="w-4 h-4 ml-1" />
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="space-y-5">
+                    <JaeBubble text={jaeReply.reflection ?? ""} />
+                    {error && <p className="text-sm text-red-500 flex items-center gap-1"><AlertCircle className="w-4 h-4" />{error}</p>}
+                    <Button className="w-full rounded-xl h-12" disabled={saving} onClick={handleAfternoonComplete}>
+                      {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
+                      {`Day ${currentInstanceNum} Complete`}
                       <ChevronRight className="w-4 h-4 ml-1" />
                     </Button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* ── Day 6 bridge question (after the 4 chapters) ── */}
+            {phase === "day6-bridge" && (
+              <div className="space-y-5">
+                {!jaeReply ? (
+                  <div className="space-y-4">
+                    <JaeBubble text="You've followed Jordan through all four chapters. Now one question — this one's about you." />
+                    <div className="space-y-2">
+                      <label className="text-sm font-medium text-foreground">
+                        {currentConfig.questions[4]}
+                      </label>
+                      <Textarea
+                        placeholder="Be honest..."
+                        value={responses[currentConfig.questions[4]] ?? ""}
+                        onChange={(e) => setResponses((r) => ({ ...r, [currentConfig.questions[4]]: e.target.value }))}
+                        className="resize-none rounded-xl min-h-[90px]"
+                      />
+                    </div>
+                    {error && <p className="text-sm text-red-500 flex items-center gap-1"><AlertCircle className="w-4 h-4" />{error}</p>}
+                    <Button
+                      className="w-full rounded-xl h-12"
+                      disabled={!(responses[currentConfig.questions[4]] ?? "").trim() || saving}
+                      onClick={handleDay6BridgeSubmit}
+                    >
+                      {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
+                      Save & Hear from Jai <ChevronRight className="w-4 h-4 ml-1" />
+                    </Button>
+                  </div>
+                ) : (
+                  // Jai has responded
+                  <div className="space-y-5">
+                    <JaeBubble text={jaeReply.reflection ?? ""} />
+                    {error && <p className="text-sm text-red-500 flex items-center gap-1"><AlertCircle className="w-4 h-4" />{error}</p>}
+                    {jaeReply.followUpQuestion ? (
+                      <FollowUpBox
+                        question={jaeReply.followUpQuestion}
+                        value={followUpAnswer}
+                        onChange={setFollowUpAnswer}
+                        acknowledged={followUpAcknowledged}
+                        onAcknowledge={() => setFollowUpAcknowledged(true)}
+                        onContinue={() => handleComplete({ day6FollowUpAnswer: followUpAnswer.trim() })}
+                        saving={saving}
+                        continueLabel="Day 6 Complete"
+                      />
+                    ) : (
+                      <Button className="w-full rounded-xl h-12" disabled={saving} onClick={() => handleComplete()}>
+                        {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
+                        Day 6 Complete <ChevronRight className="w-4 h-4 ml-1" />
+                      </Button>
+                    )}
                   </div>
                 )}
               </div>
@@ -1001,7 +1397,9 @@ export default function SevenDayRebuild() {
                 </div>
                 {currentInstanceNum! < REBUILD_INSTANCES.length && (
                   <p className="text-xs text-muted-foreground">
-                    Day {currentInstanceNum! + 1} unlocks in 24 hours.
+                    {rebuildData?.canSkipWait
+                      ? `Day ${currentInstanceNum! + 1} is unlocked already (tester).`
+                      : `Day ${currentInstanceNum! + 1} unlocks in 24 hours.`}
                   </p>
                 )}
                 <Button className="w-full rounded-xl h-12" onClick={() => { setView("overview"); setCurrentInstanceNum(null); }}>

@@ -121,6 +121,10 @@ export const rebuildInstances = pgTable("rebuild_instances", {
   status: text("status").notNull().default("locked"), // locked | unlocked | in_progress | completed
   memoryData: jsonb("memory_data").notNull().default(sql`'{}'::jsonb`),
   day7Stages: jsonb("day7_stages").notNull().default(sql`'{}'::jsonb`),
+  // Days 1-5 only: morning/afternoon sub-session progress for this day.
+  // Shape: { morningDone, afternoonDone, morningStep, stepStatus,
+  // whatGotInTheWay, afternoonStep }. See shared/rebuildSession.ts.
+  sessionState: jsonb("session_state").notNull().default(sql`'{}'::jsonb`),
   lastActivityAt: timestamp("last_activity_at"),
   completedAt: timestamp("completed_at"),
   createdAt: timestamp("created_at").defaultNow(),
@@ -304,6 +308,11 @@ export const assessments = pgTable("assessments", {
   motivationalMessage: text("motivational_message").notNull(),
   heartbeatScores: jsonb("heartbeat_scores").notNull().default(sql`'{}'::jsonb`),
   weakestHeartbeat: text("weakest_heartbeat").notNull().default(''),
+  // Results walkthrough (shown once, right after this assessment): the
+  // user's own goal statement from "What are you working toward?", and
+  // when they viewed the walkthrough (null = not yet shown/completed).
+  goalStatement: text("goal_statement"),
+  walkthroughViewedAt: timestamp("walkthrough_viewed_at"),
   createdAt: timestamp("created_at").defaultNow(),
 });
 

@@ -160,10 +160,13 @@ export default function Home() {
     queryFn: () => api.getGroundingJournal(userId!),
     enabled: !!userId && !groundingJournalDone,
   });
+  // Not gated on Journal completion — a Home visitor who bought or already
+  // started the Rebuild should see it here too, not just at /rebuild's own
+  // URL (finding: Home ignored Rebuild progress and only showed the Journal).
   const { data: rebuild } = useQuery({
     queryKey: ["rebuild", userId],
     queryFn: () => api.getRebuild(userId!),
-    enabled: !!userId && groundingJournalDone,
+    enabled: !!userId,
   });
 
   useEffect(() => {
@@ -317,41 +320,48 @@ export default function Home() {
             </div>
           </motion.div>
 
-          {groundingJournalDone && (
-            <motion.div
-              initial={{ opacity: 0, y: -4 }}
-              animate={{ opacity: 1, y: 0 }}
-              className="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 shadow-sm cursor-pointer"
-              onClick={() => setLocation("/rebuild")}
-              data-testid="banner-seven-day-rebuild"
-            >
-              <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-full bg-indigo-100 flex items-center justify-center shrink-0">
-                  <Sprout className="w-4.5 h-4.5 text-indigo-700" />
+          {rebuild && (() => {
+            const completedCount = (rebuild.instances ?? []).filter((i: any) => i.status === "completed").length;
+            return (
+              <motion.div
+                initial={{ opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 shadow-sm cursor-pointer"
+                onClick={() => setLocation("/rebuild")}
+                data-testid="banner-seven-day-rebuild"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-full bg-indigo-100 flex items-center justify-center shrink-0">
+                    <Sprout className="w-4.5 h-4.5 text-indigo-700" />
+                  </div>
+                  <div className="flex-1">
+                    {rebuild.hasCompletedRebuild ? (
+                      <>
+                        <p className="text-sm font-semibold text-indigo-900">7-Day Rebuild</p>
+                        <p className="text-xs text-indigo-700/70 mt-0.5">Revisit your plan</p>
+                      </>
+                    ) : !rebuild.hasPaidRebuild ? (
+                      <>
+                        <p className="text-sm font-semibold text-indigo-900">Start Your 7-Day Rebuild</p>
+                        <p className="text-xs text-indigo-700/70 mt-0.5">
+                          {formatUsd(PRICING.rebuildProgramCents)} one time. Graduates get Premium for {formatUsd(PRICING.rebuildGradMonthlyCents)}/mo.
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="text-sm font-semibold text-indigo-900">Continue Your 7-Day Rebuild</p>
+                        <p className="text-xs text-indigo-700/70 mt-0.5" data-testid="text-rebuild-progress">
+                          {completedCount > 0
+                            ? `${completedCount} of 7 days done — keep going.`
+                            : "Build your Actionable Goal Plan, one day at a time."}
+                        </p>
+                      </>
+                    )}
+                  </div>
                 </div>
-                <div className="flex-1">
-                  {rebuild?.hasCompletedRebuild ? (
-                    <>
-                      <p className="text-sm font-semibold text-indigo-900">7-Day Rebuild</p>
-                      <p className="text-xs text-indigo-700/70 mt-0.5">Revisit your plan</p>
-                    </>
-                  ) : rebuild && !rebuild.hasPaidRebuild ? (
-                    <>
-                      <p className="text-sm font-semibold text-indigo-900">Start Your 7-Day Rebuild</p>
-                      <p className="text-xs text-indigo-700/70 mt-0.5">
-                        {formatUsd(PRICING.rebuildProgramCents)} one time. Graduates get Premium for {formatUsd(PRICING.rebuildGradMonthlyCents)}/mo.
-                      </p>
-                    </>
-                  ) : (
-                    <>
-                      <p className="text-sm font-semibold text-indigo-900">Continue Your 7-Day Rebuild</p>
-                      <p className="text-xs text-indigo-700/70 mt-0.5">Build your Actionable Goal Plan, one day at a time.</p>
-                    </>
-                  )}
-                </div>
-              </div>
-            </motion.div>
-          )}
+              </motion.div>
+            );
+          })()}
 
           {showReassessmentBanner && (
             <motion.div

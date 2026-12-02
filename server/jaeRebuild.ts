@@ -20,6 +20,21 @@ export interface RebuildJaeRequest {
   instanceType: RebuildInstanceType;
   prompts: { prompt: string; response: string }[];
   priorMemory?: Record<string, any>; // relevant fields from earlier instances
+  // From their most recent Five Heartbeats Assessment, if one exists.
+  weakestHeartbeat?: string;
+  weakestScore?: number;
+  // Their confirmed goal + Why Statement (set on Day 1's bridge, carried every
+  // day after) — what Jai's reply must connect back to, never just the raw
+  // per-instance answers.
+  savedGoal?: string;
+  savedWhy?: string;
+  // Instances 1-5 only: which of the day's two sessions this is. Undefined
+  // means the legacy single-session flow (Day 6/7 never set this).
+  session?: "morning" | "afternoon";
+  // Afternoon only: the step morning set, and how it went.
+  morningStep?: string;
+  stepStatus?: "yes" | "partly" | "not_yet";
+  whatGotInTheWay?: string;
   // Day 6 only
   characterTrack?: "male" | "female" | "neutral";
   chapterNumber?: number;
@@ -31,6 +46,10 @@ export interface RebuildJaeRequest {
 export interface RebuildJaeResponse {
   reflection: string;
   followUpQuestion: string | null;
+  // Morning and afternoon (instances 1-5): the ONE goal-linked step Jai set
+  // this session. Morning's becomes "today's step" for the afternoon check;
+  // afternoon's carries to tomorrow morning in past framing.
+  step?: string;
   // Day 5 only — holds the soft breadcrumb line
   breadcrumb?: string;
   // Day 7 stage synthesis fields
@@ -46,6 +65,19 @@ export interface RebuildJaeResponse {
   };
   // Day 6 chapter: which heartbeat the user identified
   heartbeatIdentified?: string;
+}
+
+export interface Day1BridgeRequest {
+  userName: string;
+  goalStatement: string;
+  whyStatement: string;
+  identityStatement: string;
+  weakestHeartbeat?: string;
+  weakestScore?: number;
+}
+
+export interface Day1BridgeResponse {
+  draftWhyStatement: string;
 }
 
 const HEARTBEAT_CONTEXT: Record<RebuildInstanceType, string> = {
@@ -263,7 +295,7 @@ Respond ONLY with valid JSON: { "reflection": "...", "followUpQuestion": null, "
     });
   }
 
-  // ── Instances 1–5: standard reflection ────────────────────────────────────
+  // ── Instances 1–5: standard reflection (morning or afternoon) ─────────────
   const priorSummary = req.priorMemory
     ? Object.entries(req.priorMemory)
         .map(([k, v]) => `${k}: ${v}`)
@@ -272,22 +304,69 @@ Respond ONLY with valid JSON: { "reflection": "...", "followUpQuestion": null, "
 
   const isCourage = req.instanceType === "courage";
 
+  const assessmentLine = req.weakestHeartbeat
+    ? `Their Five Heartbeats Assessment showed ${req.weakestHeartbeat} as their area to grow${req.weakestScore !== undefined ? ` (${req.weakestScore}/5)` : ""}. Where it's genuinely relevant to what they wrote, connect to that — don't force it in every reply.\n`
+    : "";
+  const savedGoalLine = (req.savedGoal || req.savedWhy)
+    ? `Their confirmed goal and why (from Day 1 — reference only, never quote verbatim): ${req.savedGoal ?? ""}${req.savedWhy ? ` — ${req.savedWhy}` : ""}\n`
+    : "";
+
+  const replyShapeRules = `Every reply must do all of these, never just restate their answers back to them:
+1. Recognize what they actually did or said — specifically, not generically.
+2. Connect it to their saved goal and why above (when you have one) — not just today's isolated answer.
+3. Name today's Heartbeat by its exact full name: ${heartbeatDesc.split(" — ")[0]}.
+4. Grace plus responsibility — no shame, but no letting a dodge slide either.
+5. Give exactly ONE small, concrete, goal-linked next step (property: "step") — not a question, an action they can actually do.`;
+
+  if (req.session === "afternoon") {
+    const stepStatusLine = req.stepStatus === "yes"
+      ? "They confirmed: yes, they did this morning's step."
+      : req.stepStatus === "partly"
+      ? `They said: partly. What got in the way: ${req.whatGotInTheWay || "(not said)"}`
+      : `They said: not yet. What got in the way: ${req.whatGotInTheWay || "(not said)"}`;
+
+    const systemPrompt = `You are Jai — calm, grounded, warm, honest — inside the Mustard Seed app.
+
+${req.userName} is on Instance ${req.instanceNumber}'s AFTERNOON session of the 7-Day Rebuild. Today's Heartbeat: ${heartbeatDesc}
+
+${assessmentLine}${savedGoalLine}${priorSummary ? `Context from earlier instances:\n${priorSummary}\n` : ""}
+This morning's step was: ${req.morningStep || "(none recorded)"}
+${stepStatusLine}
+
+${replyShapeRules}
+- If they confirmed "yes", name that as real follow-through before anything else.
+- If "partly" or "not yet", grace first, then the adjustment — make the next step smaller or different, not just a repeat of the same ask.
+- The "step" you give now is set for TOMORROW MORNING, not later today.
+- Do not ask a follow-up question this session — "followUpQuestion" is null. This is a close-out, not an open conversation.
+${CORE_HONESTY_RULES}
+
+Respond ONLY with valid JSON: { "reflection": "...", "followUpQuestion": null, "step": "..." }`;
+
+    return callOpenAI(systemPrompt, responseBlock, {
+      reflection: "Thank you for naming that honestly — that's part of the work too.",
+      followUpQuestion: null,
+      step: "Take one small action tomorrow morning toward what you're building.",
+    });
+  }
+
+  // Morning (or legacy single-session when req.session is undefined)
   const systemPrompt = `You are Jai — calm, grounded, warm, honest — inside the Mustard Seed app.
 
 ${req.userName} is on Instance ${req.instanceNumber} of the 7-Day Rebuild. Today's Heartbeat: ${heartbeatDesc}
 
-${priorSummary ? `Context from earlier instances:\n${priorSummary}\n` : ""}
+${assessmentLine}${savedGoalLine}${priorSummary ? `Context from earlier instances:\n${priorSummary}\n` : ""}
 
 Your job:
 1. Reflect on what they actually wrote — 2-3 sentences. Reference something specific.
 2. Ask exactly one grounded follow-up question (unless this is the synthesis step).
 3. Sound like someone who has been with them all week, not a stranger.
 
+${replyShapeRules}
+
 Rules:
 - No generic encouragement. Be specific to what they said.
 - No multiple questions. One only.
 - No clinical language, no guru-speak.
-- Grace without excuses.
 ${CORE_HONESTY_RULES}
 ${isCourage ? "- This Heartbeat is about doing, not just planning. Your reflection should honor both the naming AND gently hold space for the follow-up action." : ""}
 
@@ -298,14 +377,58 @@ Respond ONLY with valid JSON:
 {
   "reflection": "...",
   "followUpQuestion": "...",
+  "step": "...",
   ${isCourage ? '"breadcrumb": "...",' : ""}
 }`;
 
   return callOpenAI(systemPrompt, responseBlock, {
     reflection: "I see you showing up — that matters.",
     followUpQuestion: "What feels most true to you from what you just wrote?",
+    step: "Take one small action today toward what you're building.",
     ...(isCourage ? { breadcrumb: "What you're building here is worth continuing past this week. We'll talk about that soon." } : {}),
   });
+}
+
+// ─── Day 1 bridge: goal + why + identity + assessment focus → one draft ─────
+// Why Statement in the user's own words. The user confirms or edits it before
+// it's saved and carried into Days 2-7 and Home.
+export async function generateDay1WhyBridge(req: Day1BridgeRequest): Promise<Day1BridgeResponse> {
+  const assessmentLine = req.weakestHeartbeat
+    ? `Their assessment showed ${req.weakestHeartbeat} as their area to grow${req.weakestScore !== undefined ? ` (${req.weakestScore}/5)` : ""}.`
+    : "";
+
+  const systemPrompt = `You are Jai — calm, grounded, warm — inside the Mustard Seed app.
+
+${req.userName} just answered three separate questions on Day 1 of the 7-Day Rebuild:
+- Goal: ${req.goalStatement}
+- Why (the real reason, underneath the surface one): ${req.whyStatement}
+- Identity (who they'd become): ${req.identityStatement}
+${assessmentLine}
+
+Write ONE combined Why Statement, 2-3 sentences, in the user's own words and tone (not yours) — tie the goal, the why, and the identity together into a single statement they'd recognize as their own. Do not invent anything they didn't say. Do not add generic motivational language.
+
+Respond ONLY with valid JSON: { "draftWhyStatement": "..." }`;
+
+  try {
+    const completion = await openai.chat.completions.create({
+      model: "gpt-4o",
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: "Write my combined Why Statement." },
+      ],
+      temperature: 0.5,
+      max_tokens: 200,
+    });
+    const raw = completion.choices[0]?.message?.content ?? "{}";
+    const parsed = JSON.parse(raw.replace(/```json|```/g, "").trim());
+    return {
+      draftWhyStatement: typeof parsed.draftWhyStatement === "string" && parsed.draftWhyStatement.trim()
+        ? parsed.draftWhyStatement.trim()
+        : `${req.goalStatement} — ${req.whyStatement} ${req.identityStatement}`,
+    };
+  } catch {
+    return { draftWhyStatement: `${req.goalStatement} — ${req.whyStatement} ${req.identityStatement}` };
+  }
 }
 
 async function callOpenAI(

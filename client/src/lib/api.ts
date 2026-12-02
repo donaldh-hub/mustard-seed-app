@@ -213,7 +213,12 @@ export const api = {
   rebuildReflect: (
     userId: string,
     instanceNumber: number,
-    data: { prompts: { prompt: string; response: string }[]; characterTrack?: string; chapterNumber?: number; stageNumber?: number; day7GoalPlan?: Record<string, any> }
+    data: {
+      prompts: { prompt: string; response: string }[];
+      characterTrack?: string; chapterNumber?: number; stageNumber?: number; day7GoalPlan?: Record<string, any>;
+      session?: "morning" | "afternoon";
+      morningStep?: string; stepStatus?: "yes" | "partly" | "not_yet"; whatGotInTheWay?: string;
+    }
   ) =>
     fetchJson<{ jae: any }>(`/users/${userId}/rebuild/${instanceNumber}/reflect`, {
       method: "POST",
@@ -222,9 +227,13 @@ export const api = {
   rebuildComplete: (
     userId: string,
     instanceNumber: number,
-    data?: { memoryData?: Record<string, any>; day7Stages?: Record<string, any> }
+    data?: {
+      memoryData?: Record<string, any>; day7Stages?: Record<string, any>;
+      session?: "morning" | "afternoon"; sessionReflection?: string; sessionStep?: string;
+      stepStatus?: "yes" | "partly" | "not_yet"; whatGotInTheWay?: string; localDate?: string;
+    }
   ) =>
-    fetchJson<{ completed: boolean; nextUnlocksAt: string | null }>(`/users/${userId}/rebuild/${instanceNumber}/complete`, {
+    fetchJson<{ completed: boolean; nextUnlocksAt: string | null; sessionState?: Record<string, any> }>(`/users/${userId}/rebuild/${instanceNumber}/complete`, {
       method: "POST",
       body: JSON.stringify(data ?? {}),
     }),
@@ -232,6 +241,21 @@ export const api = {
     fetchJson<any>(`/users/${userId}/rebuild/5/followup`, {
       method: "PATCH",
       body: JSON.stringify({ followUpStatus }),
+    }),
+  rebuildWhyBridgeDraft: (userId: string, data: { goalStatement: string; whyStatement: string; identityStatement: string }) =>
+    fetchJson<{ draftWhyStatement: string }>(`/users/${userId}/rebuild/1/why-bridge`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  rebuildWhyBridgeConfirm: (userId: string, confirmedWhyStatement: string) =>
+    fetchJson<any>(`/users/${userId}/rebuild/1/why-bridge`, {
+      method: "PATCH",
+      body: JSON.stringify({ confirmedWhyStatement }),
+    }),
+  assessmentWalkthrough: (userId: string, goalStatement: string) =>
+    fetchJson<any>(`/users/${userId}/assessment/walkthrough`, {
+      method: "POST",
+      body: JSON.stringify({ goalStatement }),
     }),
 
   exportData: (userId: string) => fetch(`${BASE}/users/${userId}/export-data`, { credentials: "include" }),
