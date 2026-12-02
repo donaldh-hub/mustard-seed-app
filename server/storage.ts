@@ -23,6 +23,7 @@ import {
   type ABTestVariant, type InsertABTestVariant, abTestVariants,
   type ReleaseItem, type InsertReleaseItem, releaseItems,
   type ChangelogEntry, type InsertChangelogEntry, changelogEntries,
+  type GoalVersion, type InsertGoalVersion, goalVersions,
   passwordResetTokens, authEvents,
 } from "@shared/schema";
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -65,6 +66,12 @@ export interface IStorage {
   getAssessments(userId: string): Promise<Assessment[]>;
   createAssessment(data: InsertAssessment): Promise<Assessment>;
   updateAssessment(id: string, data: Partial<Assessment>): Promise<Assessment | undefined>;
+
+  // Goal versions: a new row per version, oldest first — nothing here is
+  // ever overwritten. getCurrentGoalVersion is the latest row, if any.
+  getGoalVersions(userId: string): Promise<GoalVersion[]>;
+  getCurrentGoalVersion(userId: string): Promise<GoalVersion | undefined>;
+  createGoalVersion(data: InsertGoalVersion): Promise<GoalVersion>;
 
   getWeeklyReviewStatus(userId: string): Promise<{ pending: boolean; review?: WeeklyReview; daysSinceCycleStart?: number }>;
   getPendingWeeklyReview(userId: string): Promise<WeeklyReview | undefined>;
@@ -354,6 +361,20 @@ export class DatabaseStorage implements IStorage {
   async updateAssessment(id: string, data: Partial<Assessment>): Promise<Assessment | undefined> {
     const [assessment] = await db.update(assessments).set(data).where(eq(assessments.id, id)).returning();
     return assessment;
+  }
+
+  async getGoalVersions(userId: string): Promise<GoalVersion[]> {
+    return db.select().from(goalVersions).where(eq(goalVersions.userId, userId)).orderBy(asc(goalVersions.createdAt));
+  }
+
+  async getCurrentGoalVersion(userId: string): Promise<GoalVersion | undefined> {
+    const [version] = await db.select().from(goalVersions).where(eq(goalVersions.userId, userId)).orderBy(desc(goalVersions.createdAt)).limit(1);
+    return version;
+  }
+
+  async createGoalVersion(data: InsertGoalVersion): Promise<GoalVersion> {
+    const [version] = await db.insert(goalVersions).values(data).returning();
+    return version;
   }
 
   async getWeeklyReviewStatus(userId: string): Promise<{ pending: boolean; review?: WeeklyReview; daysSinceCycleStart?: number }> {

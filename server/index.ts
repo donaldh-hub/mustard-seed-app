@@ -117,6 +117,15 @@ async function ensureSchema() {
       ALTER TABLE assessments
         ADD COLUMN IF NOT EXISTS goal_statement TEXT,
         ADD COLUMN IF NOT EXISTS walkthrough_viewed_at TIMESTAMP;
+      CREATE TABLE IF NOT EXISTS goal_versions (
+        id VARCHAR PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id VARCHAR NOT NULL,
+        statement TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT 'initial',
+        classifier_note TEXT,
+        source TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT now()
+      );
     `);
     console.log("[schema] auto-migration complete");
   } catch (err) {

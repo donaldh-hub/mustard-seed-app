@@ -323,6 +323,38 @@ export const insertAssessmentSchema = createInsertSchema(assessments).omit({
 export type InsertAssessment = typeof assessments.$inferInsert;
 export type Assessment = typeof assessments.$inferSelect;
 
+// ─── Goal versions ────────────────────────────────────────────────────────────
+// A user's "what are you working toward" goal statement (captured on the
+// assessment results walkthrough and on Rebuild Day 1), kept as a real
+// history instead of one overwritten field. A new version is a new row —
+// nothing here ever overwrites an earlier one, so the original goal is
+// never lost, only superseded. This is NOT the older `goals` table (the
+// garden/streak/water-tracked goal system) — a deliberately separate,
+// lighter-weight history of the free-text goal statement only.
+export const goalVersions = pgTable("goal_versions", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  userId: varchar("user_id").notNull(),
+  statement: text("statement").notNull(),
+  // "initial": the first version ever saved for this user.
+  // "refined": a deepening/sharpening of the same underlying goal.
+  // "drifted": swapped out for a genuinely different goal.
+  // Neither "refined" nor "drifted" is ever shown to the user as a judgment —
+  // both are a normal part of the process, never shamed.
+  label: text("label").notNull().default("initial"),
+  // The classifier's own short note on why it called it refined vs drifted —
+  // for review/debugging, never shown to the user verbatim.
+  classifierNote: text("classifier_note"),
+  source: text("source").notNull(), // e.g. "assessment_walkthrough", "rebuild_day1_bridge", "manual_edit"
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const insertGoalVersionSchema = createInsertSchema(goalVersions).omit({
+  id: true,
+  createdAt: true,
+});
+export type InsertGoalVersion = typeof goalVersions.$inferInsert;
+export type GoalVersion = typeof goalVersions.$inferSelect;
+
 // ─── Trust & Safety (Agent 01) ───────────────────────────────────────────────
 // Crisis-language screening across every Jai/Jio/Jazz turn. Locked response
 // wording lives in server/trustSafety.ts — this table is the audit log.
