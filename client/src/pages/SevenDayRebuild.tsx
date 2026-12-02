@@ -276,6 +276,34 @@ export default function SevenDayRebuild() {
   const [purchaseConfirmedDismissed, setPurchaseConfirmedDismissed] = useState(false);
   const purchaseJustConfirmed = returnedFromPurchase && hasPaidRebuild && !purchaseConfirmedDismissed;
 
+  // Goal history — a new version every time it changes, never overwritten.
+  const { data: goalVersionsData } = useQuery({
+    queryKey: ["goal-versions", userId],
+    queryFn: () => api.getGoalVersions(userId!),
+    enabled: !!userId,
+  });
+  const goalVersionsList = goalVersionsData?.versions ?? [];
+  const currentGoalVersion = goalVersionsList[goalVersionsList.length - 1];
+  const priorGoalVersions = goalVersionsList.slice(0, -1);
+  const [editingGoal, setEditingGoal] = useState(false);
+  const [goalEditText, setGoalEditText] = useState("");
+  const [goalSaving, setGoalSaving] = useState(false);
+  const [showGoalHistory, setShowGoalHistory] = useState(false);
+
+  async function handleSaveGoalEdit() {
+    if (!userId || goalSaving || !goalEditText.trim()) return;
+    setGoalSaving(true);
+    try {
+      await api.saveGoalVersion(userId, goalEditText.trim());
+      await queryClient.invalidateQueries({ queryKey: ["goal-versions", userId] });
+      setEditingGoal(false);
+    } catch {
+      // Stay in the editor — the user's typed text isn't lost, they can retry.
+    } finally {
+      setGoalSaving(false);
+    }
+  }
+
   const [view, setView] = useState<View>("overview");
   const [currentInstanceNum, setCurrentInstanceNum] = useState<number | null>(null);
   const [phase, setPhase] = useState<Phase>("video");
@@ -803,6 +831,70 @@ export default function SevenDayRebuild() {
               purchaseAvailable={!!stripeConfig?.rebuildPurchaseAvailable}
               confirming={confirmingPurchase}
             />
+          )}
+
+          {/* Your goal — a new version every time it changes, never overwritten */}
+          {currentGoalVersion && (
+            <div className="bg-white rounded-2xl p-4 border border-border/40 shadow-sm space-y-3" data-testid="card-rebuild-goal">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold text-primary uppercase tracking-wider">Your Goal</p>
+                {!editingGoal && (
+                  <button
+                    className="text-xs text-muted-foreground hover:text-foreground underline"
+                    onClick={() => { setGoalEditText(currentGoalVersion.statement); setEditingGoal(true); }}
+                    data-testid="button-edit-goal"
+                  >
+                    Edit
+                  </button>
+                )}
+              </div>
+              {!editingGoal ? (
+                <p className="text-sm text-foreground leading-relaxed">{currentGoalVersion.statement}</p>
+              ) : (
+                <div className="space-y-2">
+                  <Textarea
+                    value={goalEditText}
+                    onChange={(e) => setGoalEditText(e.target.value)}
+                    className="resize-none rounded-xl min-h-[80px]"
+                  />
+                  <div className="flex gap-2">
+                    <Button size="sm" className="flex-1 rounded-xl" disabled={!goalEditText.trim() || goalSaving} onClick={handleSaveGoalEdit}>
+                      {goalSaving ? <Loader2 className="w-4 h-4 animate-spin mr-1" /> : null}
+                      Save
+                    </Button>
+                    <Button size="sm" variant="outline" className="flex-1 rounded-xl" onClick={() => setEditingGoal(false)} disabled={goalSaving}>
+                      Cancel
+                    </Button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    This won't replace your earlier goal — it stays below, and this becomes a new entry.
+                  </p>
+                </div>
+              )}
+              {priorGoalVersions.length > 0 && (
+                <div>
+                  <button
+                    className="text-xs text-muted-foreground hover:text-foreground underline"
+                    onClick={() => setShowGoalHistory((v) => !v)}
+                    data-testid="button-goal-history-toggle"
+                  >
+                    {showGoalHistory ? "Hide" : "See"} your goal history ({priorGoalVersions.length})
+                  </button>
+                  {showGoalHistory && (
+                    <div className="mt-2 space-y-2">
+                      {[...priorGoalVersions].reverse().map((v) => (
+                        <div key={v.id} className="text-xs text-muted-foreground border-l-2 border-border/40 pl-2">
+                          <span className="font-medium text-foreground/70">
+                            {v.label === "initial" ? "Your original goal" : v.label === "refined" ? "Refined" : "Earlier goal"}:
+                          </span>{" "}
+                          {v.statement}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           )}
 
           {/* Day 5 follow-up prompt if pending */}

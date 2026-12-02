@@ -37,6 +37,7 @@ import { analyzePhoto, type VisionAnalysisResult } from "./visionAnalysis";
 import { assessments, insertGoalSchema } from "@shared/schema";
 import { mergeRebuildMemory } from "@shared/rebuildDay7";
 import { mergeSessionState, isDayFullyDone, carriedStepFromPreviousDay, needsWhatGotInTheWay, type RebuildSessionState } from "@shared/rebuildSession";
+import { saveGoalVersion } from "./goalVersioning";
 import type { InsertAssessment, Assessment, Goal, RebuildInstance, Entry, User, SafetyThreadMessage, SafetyTier, GroundingJournalEntry } from "@shared/schema";
 import { deriveEffectiveState, isPremium, getSubscriptionBadge, getTrialDaysRemaining, getFeatureLimits, validateReceiptUpdate, computeStateTransition } from "./subscriptionEngine";
 import { getSubscriptionPeriodEnd, getInvoiceSubscriptionId } from "./stripeShapes";
@@ -3604,6 +3605,22 @@ export async function registerRoutes(
     }
   }
 
+  // Mirror a new goal version to Calendar/Memory so the original (and every
+  // version in between) stays visible even after a refinement or a drift —
+  // never just a silent overwrite.
+  async function mirrorGoalVersionToCalendar(
+    userId: string, statement: string, label: "initial" | "refined" | "drifted", previous: string | undefined,
+  ) {
+    try {
+      const summary = label === "initial"
+        ? `Your starting goal: ${statement}`
+        : `Goal ${label === "refined" ? "refined" : "updated"}: ${statement}${previous ? ` (was: ${previous})` : ""}`;
+      await storage.createEntry({ userId, goalId: null, date: todayStr(), summary, mood: "neutral" });
+    } catch (calErr) {
+      console.error("[GOAL_VERSION] calendar_entry_error:", (calErr as Error).message);
+    }
+  }
+
   async function mirrorJournalToCalendar(userId: string, dayNumber: number, session: string, keyTheme: string | null | undefined, localDate: string | undefined, nextStep?: string | null) {
     const sessionLabel = session === "morning" ? "Morning" : session === "evening" ? "Evening" : "Grounding Statement";
     try {
@@ -4367,6 +4384,16 @@ export async function registerRoutes(
 
         await mirrorRebuildToCalendar(userId, instanceNumber, session, sessionReflection, localDate, sessionStep);
 
+        // Day 1's morning goal answer is the same evolving goal the results
+        // walkthrough first captured — version it instead of letting it sit
+        // as a second, disconnected "goal" field.
+        if (instanceNumber === 1 && session === "morning" && typeof memoryData?.goalStatement === "string" && memoryData.goalStatement.trim()) {
+          const goalResult = await saveGoalVersion(storage, userId, memoryData.goalStatement, "rebuild_day1_bridge");
+          if (goalResult.isNewStatement) {
+            await mirrorGoalVersionToCalendar(userId, goalResult.version.statement, goalResult.version.label as any, goalResult.previous?.statement);
+          }
+        }
+
         return res.json({
           completed: dayDone,
           sessionState: newState,
@@ -4492,10 +4519,51 @@ export async function registerRoutes(
         goalStatement: goalStatement?.trim() || latest.goalStatement || null,
         walkthroughViewedAt: new Date(),
       } as any);
-      return res.json({ assessment: updated });
+
+      let goalVersion: Awaited<ReturnType<typeof saveGoalVersion>> | null = null;
+      if (goalStatement?.trim()) {
+        goalVersion = await saveGoalVersion(storage, userId, goalStatement, "assessment_walkthrough");
+        if (goalVersion.isNewStatement) {
+          await mirrorGoalVersionToCalendar(userId, goalVersion.version.statement, goalVersion.version.label as any, goalVersion.previous?.statement);
+        }
+      }
+
+      return res.json({ assessment: updated, goalVersion: goalVersion?.version ?? null });
     } catch (err: any) {
       console.error("[ASSESSMENT] walkthrough save error:", err?.message);
       return res.status(500).json({ message: "Walkthrough save error" });
+    }
+  });
+
+  // GET goal version history — oldest first, nothing ever overwritten.
+  app.get("/api/users/:userId/goal-versions", async (req, res) => {
+    try {
+      const { userId } = req.params;
+      const versions = await storage.getGoalVersions(userId);
+      return res.json({ versions });
+    } catch (err: any) {
+      console.error("[GOAL_VERSION] list error:", err?.message);
+      return res.status(500).json({ message: "Goal version list error" });
+    }
+  });
+
+  // POST a manual goal edit — e.g. from Home's "edit your goal" control.
+  // Always creates a new version; never overwrites the one before it.
+  app.post("/api/users/:userId/goal-versions", async (req, res) => {
+    try {
+      const { userId } = req.params;
+      const { statement } = req.body as { statement?: string };
+      if (!statement || !statement.trim()) {
+        return res.status(400).json({ message: "statement is required" });
+      }
+      const result = await saveGoalVersion(storage, userId, statement, "manual_edit");
+      if (result.isNewStatement) {
+        await mirrorGoalVersionToCalendar(userId, result.version.statement, result.version.label as any, result.previous?.statement);
+      }
+      return res.json({ version: result.version, previous: result.previous ?? null, isNewStatement: result.isNewStatement });
+    } catch (err: any) {
+      console.error("[GOAL_VERSION] create error:", err?.message);
+      return res.status(500).json({ message: "Goal version save error" });
     }
   });
 

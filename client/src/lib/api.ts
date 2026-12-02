@@ -258,6 +258,16 @@ export const api = {
       body: JSON.stringify({ goalStatement }),
     }),
 
+  getGoalVersions: (userId: string) =>
+    fetchJson<{ versions: { id: string; statement: string; label: "initial" | "refined" | "drifted"; source: string; createdAt: string }[] }>(
+      `/users/${userId}/goal-versions`
+    ),
+  saveGoalVersion: (userId: string, statement: string) =>
+    fetchJson<{ version: any; previous: any; isNewStatement: boolean }>(`/users/${userId}/goal-versions`, {
+      method: "POST",
+      body: JSON.stringify({ statement }),
+    }),
+
   exportData: (userId: string) => fetch(`${BASE}/users/${userId}/export-data`, { credentials: "include" }),
   resetProgress: (userId: string) =>
     fetchJson<{ message: string }>(`/users/${userId}/reset-progress`, { method: "POST" }),
