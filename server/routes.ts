@@ -4,17 +4,43 @@ import { storage } from "./storage";
 import { requireAuth } from "./auth";
 import { generateJaeResponse, getWeakestHeartbeat, computeHeartbeatScores } from "./heartbeat";
 import { generateDepthResponse } from "./jaeCoach";
-import { generateJournalReflection } from "./jaeJournal";
+import { readMoment, readMomentByWords, ANSWER_THE_MOMENT } from "./momentReader";
+import { buildMemoryCards, memoryContextLines } from "./memoryCards";
+import { generateJournalReflection, generateFollowUpAck, FOLLOW_UP_ACK_FALLBACK, STEP_CHECK_PREFIX, allThin, angerAtJaiFrom, CORRECTS, fixNoticed, fixFeeling } from "./jaeJournal";
+import { flaggedResponses } from "./journalGuards";
+// The prompt label a one-line Grounding Statement is saved under.
+const STATEMENT_PROMPT = "Your Grounding Statement";
 import { generateRebuildReflection, type RebuildInstanceType } from "./jaeRebuild";
+import { evaluateMessage, evaluateSafetyReply } from "./trustSafety";
+import { plantGoal } from "./goalPlanting";
+import { handleGoalSetupTurn, shouldOfferGoalSetup, startGoalSetup, pendingSetupForChat, plantFromChat, fixGoalFromChat } from "./goalSetup";
+import { buildOpeningLine, buildJournalStepLine } from "./chatOpening";
+import { handleTourTurn, postJournalWelcome, postStruggleOffer } from "./tour";
+import { assessFreshness, decidePhotoWater } from "./photoProof";
+import { photoReplyText, photoMemoryLines, rewardPhoto, logPhotoDecision, resolveHeldPhotoReply } from "./photoReview";
+import { getActiveStyleGuide, checkContent, runRollingSample } from "./qualitySupervisor";
+import { classifySupportInquiry, generateWeeklyStuckReport } from "./supportAgent";
+import { recordAndDunFailedPayment, recordPaymentRecovered, recordCancellationRequested, recordSubscriptionStarted, runReconciliation, generateBillingReport } from "./billingAgent";
+import { createContentDraft, listContentDrafts, reviewContentDraft, addCalendarEntry, listCalendarEntries, updateCalendarEntryStatus } from "./contentAgent";
+import { maybeInjectRetentionNudge, generateEngagementLiftReport, getSegmentSnapshot } from "./retentionAgent";
+import { computeFunnelSnapshot, computeCohortRetention, runAnomalyCheck, generateWeeklyDigest } from "./analyticsAgent";
+import { draftCurriculumModule, listCurriculumDrafts, reviewCurriculumDraft } from "./curriculumAgent";
+import { proposeTest, approveTest, recordImpression, recordConversion, checkSignificance, concludeTest, listTests, getTestWithVariants } from "./funnelOptimizationAgent";
+import { logItem, listReleaseItems, stageItem, verifyItem, markShipped, rejectItem, getChangelog } from "./releaseOpsAgent";
+import { getMasterQueue, routeIncomingTask, checkForConflicts } from "./chiefOfStaffAgent";
 import { buildContinuityContext } from "./continuityContext";
-import { evaluateHeartbeatDirections, generateCollectiveAnalysis } from "./weeklyReview";
+import { evaluateHeartbeatDirections, generateCollectiveAnalysis, type HeartbeatDirections } from "./weeklyReview";
 import { computeGrowthUpdate, computeGrowthStateFromEntries, computeGrowthStateWithBoost, SEED_STAGE_INFO, CUP_IDENTITY_STATEMENTS, BOOST_FIRST_CUP_THRESHOLD } from "./waterEngine";
 import { classifyMultipleActions, aggregateClassifications, computeWaterFromAP, checkEscalation, computeEscalationFromMessages, computeHeartbeatBalance, type HeartbeatCredits, type HeartbeatKey, HEARTBEAT_NAMES } from "./titan";
 import { processRewardTransaction, REWARD_CONFIG, type RewardActionType, type RewardResult } from "./rewardEngine";
-import { analyzePhoto } from "./visionAnalysis";
+import { analyzePhoto, type VisionAnalysisResult } from "./visionAnalysis";
 import { assessments, insertGoalSchema } from "@shared/schema";
-import type { InsertAssessment, Assessment, Goal } from "@shared/schema";
+import { mergeRebuildMemory } from "@shared/rebuildDay7";
+import type { InsertAssessment, Assessment, Goal, RebuildInstance, Entry, User, SafetyThreadMessage, SafetyTier, GroundingJournalEntry } from "@shared/schema";
 import { deriveEffectiveState, isPremium, getSubscriptionBadge, getTrialDaysRemaining, getFeatureLimits, validateReceiptUpdate, computeStateTransition } from "./subscriptionEngine";
+import { getSubscriptionPeriodEnd, getInvoiceSubscriptionId } from "./stripeShapes";
+import { computeShowUpStreak } from "./showUpStreak";
+import { computeJournalGate, isEntryBlocked, isValidTimeZone, eveningOpensAt, reflectionChoices, isCommitmentKept, isPacingTester } from "./journalPacing";
 import { registerObjectStorageRoutes } from "./replit_integrations/object_storage";
 import { sql } from "drizzle-orm";
 
@@ -45,8 +71,147 @@ async function assertGoalOwns(req: Request, res: Response, goalId: string): Prom
   return goal;
 }
 
+// Gate for founder-only internal endpoints (Trust & Safety / Quality Supervisor
+// audit surfaces). There's no admin role on the users table yet, so this is a
+// lightweight shared-secret stopgap, not real RBAC — a follow-up, not this
+// phase's job to build.
+function requireAdminKey(req: Request, res: Response, next: NextFunction) {
+  const configuredKey = process.env.ADMIN_API_KEY;
+  if (!configuredKey) {
+    return res.status(503).json({ message: "Admin API not configured — set ADMIN_API_KEY to enable." });
+  }
+  if (req.header("x-admin-key") !== configuredKey) {
+    return res.status(403).json({ message: "Forbidden" });
+  }
+  return next();
+}
+
+// A correction right after a safety reply ("I didn't say anything about
+// suicide"): Jai owns that he jumped and asks what they meant.
+const CORRECTION = /\b((didn'?t|didnt|did not|never) (say|said|mean|talk)|not (suicidal|what i (said|meant))|wasn'?t (talking|saying)|that'?s not what i (said|meant)|wtf (are )?(you|u) talking about|i'?m not (suicidal|going to hurt))/i;
+// What Jai saves, where to see it, and (truthfully) what can't be done yet.
+const RECORDING_QUESTION = /\b(why|what) (are|r|do|did) (you|u) (just )?(record|sav|stor|keep|track|remember|log)\w*/i;
+const RECORDING_ANSWER = "Fair question. I save what you tell me (your journal answers, check-ins, and goal steps) so I can remember your goal and notice patterns with you. You can see all of it in Memory, the calendar tab. There isn't a way to delete a single entry yet; Profile, Export My Data downloads everything I have.";
+
+// Pleasantries and acknowledgments: not reflections, never saved or shown
+// as "Reflection saved".
+const CASUAL_CHAT = /^(ok(ay)?|k|thanks?|thank (you|u)|thx|ty|cool|got it|sounds good|great|nice|awesome|perfect|lol|haha|yes|yeah|yep|no|nope|sure|alright|bye|good ?night|hi|hey|hello|appreciate (it|you)|will do)\b[\s\w,]{0,30}$/i;
+// Questions, complaints and lines aimed at Jai or the app aren't reflections:
+// never saved to Memory or shown as "Reflection saved".
+const NOT_REFLECTION = /\?\s*$|^(why|what|how|so you|are you|do you|can you|did you|where)\b|\b(fuck (you|off)|ignor(e|ing) me|you('?re| are)? not (\w+ )?(listening|helping|here)|robot(ic)?|glitch|dumb ?ass|this app)\b/i;
+function isNotReflection(text: string): boolean {
+  return NOT_REFLECTION.test(text.trim());
+}
+
+function isCasualChat(text: string): boolean {
+  const t = text.trim().replace(/[!.?,🙏😊👍❤️]+/gu, "").trim();
+  const words = t.split(/\s+/).length;
+  return t.length < 20
+    || (CASUAL_CHAT.test(t) && words <= 7)
+    // Thank-yous are thank-yous, even long ones ("thanks so much for helping me with all of this").
+    || (/^(thanks?|thank (you|u)|thx|ty|appreciate)\b/i.test(t) && words <= 12);
+}
+
+// One line describing a photo memory, from its stored vision analysis.
+function photoSummary(p: { analysisJson?: unknown; tags?: unknown }): string {
+  const a = (p.analysisJson ?? {}) as { labels?: string[]; action_type?: string };
+  const labels = Array.isArray(a.labels) ? a.labels.slice(0, 4).join(", ") : "";
+  return [a.action_type?.replace(/_/g, " "), labels].filter(Boolean).join(": ") || "photo check-in";
+}
+
 function todayStr(): string {
   return new Date().toISOString().split("T")[0];
+}
+
+// Shift a calendar date string (YYYY-MM-DD) by whole days. Pure date math in
+// UTC so the result never drifts with the server's timezone — the input is
+// already the user's local date.
+function shiftDateStr(dateStr: string, days: number): string {
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().split("T")[0];
+}
+
+// Rewarded ("happy") entries that count toward a goal's garden. An entry counts
+// if it was written after the goal was planted, or falls on/after the goal's
+// UTC planting date (the original rule, kept so no existing garden shrinks).
+// The timestamp check fixes evening actions in US timezones, whose local date
+// is a day behind the UTC planting date.
+function rewardedEntriesForGoal(goal: Goal, entries: Entry[]): Entry[] {
+  const plantedAt = goal.createdAt ? new Date(goal.createdAt).getTime() : 0;
+  const plantedDate = goal.createdAt ? new Date(goal.createdAt).toISOString().split("T")[0] : "1970-01-01";
+  return entries.filter((e) =>
+    e.mood === "happy" &&
+    (e.date >= plantedDate || (!!e.createdAt && new Date(e.createdAt).getTime() >= plantedAt))
+  );
+}
+
+// The single growth calculation every screen shows: garden, chat water bar,
+// photo and confirm-progress responses. Water = sum of rewarded entries'
+// waterUnits (1 each, 2 for Premium weighted actions).
+function computeDisplayGrowth(goal: Goal, entries: Entry[], user: User | undefined) {
+  const waterCount = rewardedEntriesForGoal(goal, entries)
+    .reduce((sum, e) => sum + (e.waterUnits ?? 1), 0);
+  const boostEligible = goal.goalType === "targeted" && !!user && !user.firstGoalMomentumUsed;
+  const growth = boostEligible
+    ? computeGrowthStateWithBoost(waterCount)
+    : computeGrowthStateFromEntries(waterCount);
+  return {
+    ...growth,
+    waterCount,
+    boostEligible,
+    momentumBoostActive: boostEligible && waterCount < BOOST_FIRST_CUP_THRESHOLD,
+  };
+}
+
+// Water-bar animation fields for a before/after pair of display growth states.
+function waterTransition(
+  before: ReturnType<typeof computeDisplayGrowth>,
+  after: ReturnType<typeof computeDisplayGrowth>,
+) {
+  const cupJustFilled = after.cupsFilled > before.cupsFilled;
+  return {
+    waterEvents: after.waterEvents,
+    cupsFilled: after.cupsFilled,
+    seedStage: after.seedStage,
+    fillPercent: after.fillPercent,
+    cupJustFilled,
+    stageAdvanced: after.seedStage > before.seedStage,
+    preResetFillPercent: cupJustFilled ? 100 : after.fillPercent,
+  };
+}
+
+// Premium "weighted water": courage actions and adaptive recoveries (doing it
+// anyway on a hard day) are worth 2 garden water instead of 1.
+function weightedWaterUnits(user: User, category: string, heartbeat: string | null): number {
+  if (!getFeatureLimits(user).waterWeighting) return 1;
+  return category === "AR" || heartbeat === "courage" ? 2 : 1;
+}
+
+// Lite weekly review: a plain-language recap built from the week's numbers,
+// with no AI call.
+function buildWeeklySummary(
+  goalProgress: { hasGoal: boolean; goalStatement?: string; netChange?: number | null },
+  directions: HeartbeatDirections,
+): string {
+  const parts: string[] = [];
+  if (goalProgress.hasGoal) {
+    const net = goalProgress.netChange;
+    parts.push(net == null
+      ? `This week you kept "${goalProgress.goalStatement}" in front of you.`
+      : `"${goalProgress.goalStatement}" moved ${net > 0 ? "+" : ""}${net} this week.`);
+  } else {
+    parts.push("No targeted goal was active this week.");
+  }
+  const named = (dir: string) => Object.entries(directions)
+    .filter(([k, d]) => d === dir && HEARTBEAT_NAMES[k as HeartbeatKey])
+    .map(([k]) => HEARTBEAT_NAMES[k as HeartbeatKey]);
+  const rising = named("up");
+  const slipping = named("down");
+  if (rising.length) parts.push(`Rising: ${rising.join(", ")}.`);
+  if (slipping.length) parts.push(`Needs attention: ${slipping.join(", ")}.`);
+  if (!rising.length && !slipping.length) parts.push("Your heartbeats held steady.");
+  return parts.join(" ");
 }
 
 function pick<T>(arr: T[]): T {
@@ -158,6 +323,10 @@ const DAILY_ENCOURAGEMENTS = [
   "You've shown up before. You can show up again today.",
 ];
 
+// Jai's daily opening in Chat (at most once per 20h). With an active goal
+// it's the latest step from Memory, asked about; with no goal, nothing here —
+// the guided goal offer opens instead. DAILY_ENCOURAGEMENTS is only the
+// fallback if the opening can't be built.
 async function maybeInjectDailyEncouragement(userId: string): Promise<void> {
   const user = await storage.getUser(userId);
   if (!user || user.notifyDailyEncouragement === false) return;
@@ -165,9 +334,32 @@ async function maybeInjectDailyEncouragement(userId: string): Promise<void> {
   const lastSent = (user as any).lastDailyEncouragementSentAt;
   if (lastSent && Date.now() - new Date(lastSent).getTime() < 20 * 3600000) return;
 
-  const idx = new Date().getDay() % DAILY_ENCOURAGEMENTS.length;
-  await storage.createMessage({ userId, text: DAILY_ENCOURAGEMENTS[idx], sender: "jae" });
+  const goals = await storage.getActiveGoals(userId);
+  if (goals.length === 0) {
+    // No goal yet: the one exception is the 3-Day Journal's last step,
+    // asked once, the next day (the goal offer follows it).
+    const line = await buildJournalStepLine(userId, lastSent ? new Date(lastSent) : null).catch(() => null);
+    if (!line) return;
+    await storage.createMessage({ userId, text: line, sender: "jae" });
+    await storage.updateUser(userId, { lastDailyEncouragementSentAt: new Date() } as any);
+    return;
+  }
+  const opening = await buildOpeningLine(userId).catch(() => null);
+  const text = opening ?? DAILY_ENCOURAGEMENTS[new Date().getDay() % DAILY_ENCOURAGEMENTS.length];
+  await storage.createMessage({ userId, text, sender: "jae" });
   await storage.updateUser(userId, { lastDailyEncouragementSentAt: new Date() } as any);
+}
+
+// A user with no active goal gets Jai's goal offer when they open Chat — at
+// most once per login session (re-offered after 12h in a long session).
+const GOAL_OFFER_SESSION_GAP_MS = 12 * 3600000;
+async function maybeOfferGoalSetup(req: Request, userId: string): Promise<void> {
+  const session = req.session as any;
+  const last = session?.goalOfferAt ? Number(session.goalOfferAt) : 0;
+  if (last && Date.now() - last < GOAL_OFFER_SESSION_GAP_MS) return;
+  if (!(await shouldOfferGoalSetup(userId))) return;
+  if (session) session.goalOfferAt = Date.now();
+  await startGoalSetup(userId, "chat");
 }
 
 async function maybeInjectWeeklySummaryToChat(userId: string): Promise<void> {
@@ -228,6 +420,28 @@ export function registerStripeWebhook(app: Express) {
         switch (event.type) {
           case "checkout.session.completed": {
             const session = event.data.object;
+
+            // One-time 7-Day Rebuild purchase (PRICING.rebuildProgramCents) — grants Rebuild access, no subscription.
+            if (session.mode === "payment" && session.metadata?.purchase === "rebuild") {
+              const buyerId = session.client_reference_id || session.metadata?.userId;
+              if (!buyerId) {
+                console.error("[STRIPE] Rebuild checkout.session.completed missing userId reference");
+                break;
+              }
+              if (session.payment_status !== "paid") {
+                console.warn(`[STRIPE] Rebuild checkout completed but payment_status=${session.payment_status}; access not granted`);
+                break;
+              }
+              const buyer = await storage.getUser(buyerId);
+              if (!buyer) break;
+              await storage.updateUser(buyerId, {
+                hasPaidRebuild: true,
+                ...(session.customer ? { stripeCustomerId: session.customer as string } : {}),
+              } as any);
+              console.log(`[STRIPE] Rebuild purchase recorded for user ${buyerId.slice(0, 8)}***`);
+              break;
+            }
+
             if (session.mode !== "subscription") break;
 
             const userId = session.client_reference_id || session.metadata?.userId;
@@ -240,7 +454,11 @@ export function registerStripeWebhook(app: Express) {
             if (!user) break;
 
             const subscription: any = await stripe.subscriptions.retrieve(session.subscription as string);
-            const periodEnd = new Date(subscription.current_period_end * 1000);
+            const periodEnd = getSubscriptionPeriodEnd(subscription);
+            if (!periodEnd) {
+              console.error(`[STRIPE_ACTION_NEEDED] checkout.session.completed: no valid period end on subscription ${subscription?.id}; user ${userId.slice(0, 8)}*** paid but was NOT activated`);
+              break;
+            }
             const productId = subscription.items?.data?.[0]?.price?.id;
 
             const transition = computeStateTransition(user.subscriptionState as any, {
@@ -257,6 +475,7 @@ export function registerStripeWebhook(app: Express) {
             } as any);
 
             console.log(`[STRIPE] Subscription activated for user ${userId.slice(0, 8)}***`);
+            await recordSubscriptionStarted(userId).catch(() => {});
             break;
           }
 
@@ -269,8 +488,17 @@ export function registerStripeWebhook(app: Express) {
             const user = await storage.getUserByStripeCustomerId(invoice.customer as string);
             if (!user) break;
 
-            const subscription: any = await stripe.subscriptions.retrieve(invoice.subscription as string);
-            const periodEnd = new Date(subscription.current_period_end * 1000);
+            const subscriptionId = getInvoiceSubscriptionId(invoice);
+            if (!subscriptionId) {
+              console.error(`[STRIPE_ACTION_NEEDED] invoice.payment_succeeded: no subscription on invoice ${invoice?.id}; renewal NOT recorded for user ${user.id.slice(0, 8)}***`);
+              break;
+            }
+            const subscription: any = await stripe.subscriptions.retrieve(subscriptionId);
+            const periodEnd = getSubscriptionPeriodEnd(subscription);
+            if (!periodEnd) {
+              console.error(`[STRIPE_ACTION_NEEDED] invoice.payment_succeeded: no valid period end on subscription ${subscriptionId}; renewal NOT recorded for user ${user.id.slice(0, 8)}***`);
+              break;
+            }
 
             const transition = computeStateTransition(user.subscriptionState as any, {
               platform: "STRIPE",
@@ -295,6 +523,13 @@ export function registerStripeWebhook(app: Express) {
 
             await storage.updateUser(user.id, transition as any);
             console.log(`[STRIPE] Payment failed for user ${user.id.slice(0, 8)}***`);
+
+            // Billing & Subscription Agent (Phase 4) — dunning sequence.
+            // Additive to the state transition above; never blocks the
+            // webhook ack even if the email send itself fails.
+            await recordAndDunFailedPayment(user.id).catch((err) => {
+              console.error("[BILLING] dunning error:", err);
+            });
             break;
           }
 
@@ -303,7 +538,11 @@ export function registerStripeWebhook(app: Express) {
             const user = await storage.getUserByStripeCustomerId(subscription.customer as string);
             if (!user) break;
 
-            const periodEnd = new Date(subscription.current_period_end * 1000);
+            const periodEnd = getSubscriptionPeriodEnd(subscription);
+            if (!periodEnd) {
+              console.error(`[STRIPE_ACTION_NEEDED] customer.subscription.updated: no valid period end on subscription ${subscription?.id}; change NOT recorded for user ${user.id.slice(0, 8)}***`);
+              break;
+            }
 
             if (subscription.cancel_at_period_end) {
               const transition = computeStateTransition(user.subscriptionState as any, {
@@ -312,6 +551,7 @@ export function registerStripeWebhook(app: Express) {
                 expiresAt: periodEnd,
               });
               await storage.updateUser(user.id, transition as any);
+              await recordCancellationRequested(user.id).catch(() => {});
             } else if (subscription.status === "active" && user.subscriptionState !== "PREMIUM_ACTIVE") {
               const transition = computeStateTransition(user.subscriptionState as any, {
                 platform: "STRIPE",
@@ -319,6 +559,7 @@ export function registerStripeWebhook(app: Express) {
                 expiresAt: periodEnd,
               });
               await storage.updateUser(user.id, transition as any);
+              await recordPaymentRecovered(user.id).catch(() => {});
             }
             break;
           }
@@ -347,6 +588,13 @@ export function registerStripeWebhook(app: Express) {
       }
     }
   );
+}
+
+// HARDAWAYAI accounts (and anyone on the pacing tester list) may wipe their
+// own account back to brand new from Profile.
+function canStartOver(email: string | null | undefined): boolean {
+  if (!email) return false;
+  return email.trim().toLowerCase().endsWith("@hardawayai.com") || isPacingTester(email, process.env.JOURNAL_PACING_SKIP_EMAILS);
 }
 
 export async function registerRoutes(
@@ -387,6 +635,7 @@ export async function registerRoutes(
       subscriptionBadge: getSubscriptionBadge(user),
       trialDaysRemaining: getTrialDaysRemaining(user),
       featureLimits: getFeatureLimits({ ...user, ...effective } as any),
+      canStartOver: canStartOver(user.email),
     });
   });
 
@@ -406,9 +655,41 @@ export async function registerRoutes(
       maybeInjectReassessmentNudge(userId),
       maybeInjectDailyEncouragement(userId),
       maybeInjectWeeklySummaryToChat(userId),
+      maybeInjectRetentionNudge(userId),
     ]);
+    await maybeOfferGoalSetup(req, userId).catch((err) => console.error("[GOAL_SETUP] offer error:", err));
     const msgs = await storage.getMessages(userId);
     return res.json(msgs);
+  });
+
+  // "Enter the Mustard Seed App" (journal completion): Jai's welcome in Chat,
+  // offering the tour or the first goal (once).
+  app.post("/api/users/:userId/journal-welcome", async (req, res) => {
+    try {
+      const message = await postJournalWelcome(req.params.userId);
+      // The welcome already offers the goal; don't stack the goal offer on it.
+      (req.session as any).goalOfferAt = Date.now();
+      return res.json({ posted: !!message });
+    } catch (err) {
+      console.error("[TOUR] welcome error:", err);
+      return res.status(500).json({ message: "Couldn't post the welcome." });
+    }
+  });
+
+  // "Plant this as my first goal" (journal completion) — opens Jai's guided
+  // setup in Chat with a goal suggested from their Memory.
+  app.post("/api/users/:userId/goal-setup/start", async (req, res) => {
+    try {
+      const userId = req.params.userId;
+      if ((await storage.getActiveGoals(userId)).length > 0) return res.json({ started: false, reason: "has_goal" });
+      const source = req.body?.source === "journal" ? "journal" : "chat";
+      const message = await startGoalSetup(userId, source);
+      (req.session as any).goalOfferAt = Date.now();
+      return res.json({ started: true, message });
+    } catch (err) {
+      console.error("[GOAL_SETUP] start error:", err);
+      return res.status(500).json({ message: "Couldn't start goal setup." });
+    }
   });
 
   app.post("/api/users/:userId/messages", async (req, res) => {
@@ -421,10 +702,88 @@ export async function registerRoutes(
 
       const userMsg = await storage.createMessage({ userId, text: rawText, sender: "user" });
 
+      await storage.refreshShowUpStreak(userId);
       const user = await storage.getUser(userId);
       if (!user) return res.status(404).json({ message: "User not found" });
 
-      const name = user.name || "";
+      // ─── Trust & Safety Agent (Agent 01) — runs first, before any other branch ───
+      const safetyRecentMessages = await storage.getMessages(userId);
+      const safetyResult = await evaluateMessage(
+        userId,
+        rawText,
+        safetyRecentMessages.slice(-8).map((m) => ({ sender: m.sender, text: m.text })),
+        "chat"
+      );
+      if (safetyResult.triggered && safetyResult.responseText) {
+        const safeMsg = await storage.createMessage({ userId, text: safetyResult.responseText, sender: "jae" });
+        return res.json({ userMessage: userMsg, jaeMessage: safeMsg, safetyTriggered: true });
+      }
+
+      // ─── Moment Reader: read the last message before any other branch ───
+      const moment = await readMoment(rawText, safetyRecentMessages.slice(-8).map((m) => ({ sender: m.sender, text: m.text })));
+      const lastJai = [...safetyRecentMessages].reverse().find((m) => m.sender === "jae")?.text ?? "";
+      console.log(`[MOMENT] state=${moment.state} tension=${moment.tension} intent=${moment.intent} streak=${moment.hostileStreak}${moment.stake ? ` stake="${moment.stake}"` : ""}`);
+
+      // After a crisis-resources reply, pushback ("where did that come from?",
+      // "I didn't say anything about suicide") is answered by Jai in plain
+      // words (see afterSafety in jaeCoach), never with a template.
+      const lastJaiIdx = safetyRecentMessages.map((m) => m.sender).lastIndexOf("jae");
+      if (CORRECTION.test(rawText) && moment.state !== "correction") moment.state = "correction";
+      const pushback = ["correction", "app_question", "frustrated_at_jai", "hostile", "doubt"].includes(moment.state)
+        || /\b(where did (that|this) come from|why did you (say|send|ask)|what was that( about)?|what('?s| is) (that|988)|why are you asking|huh\??$|wtf)\b/i.test(rawText);
+      // Only a real safety reply counts (not Jai explaining what 988 is).
+      const lastWasSafety = /741741|heavier than what I'm built|something heavier going on|do you mean you're done with the app/.test(lastJai);
+      const afterSafety = pushback && lastWasSafety
+        ? ([...safetyRecentMessages.slice(0, Math.max(0, lastJaiIdx))].reverse().find((m) => m.sender === "user")?.text ?? "")
+        : "";
+      const angerNearby = moment.state === "frustrated_at_jai" || moment.state === "hostile"
+        || safetyRecentMessages.filter((m) => m.sender === "user").slice(-3, -1).some((m) => {
+          const s2 = readMomentByWords(m.text).state;
+          return s2 === "frustrated_at_jai" || s2 === "hostile";
+        });
+
+      // ─── "Why are you recording my responses?" — a plain, true answer ───
+      if (RECORDING_QUESTION.test(rawText)) {
+        const msg = await storage.createMessage({ userId, sender: "jae", text: RECORDING_ANSWER });
+        return res.json({ userMessage: userMsg, jaeMessage: msg });
+      }
+
+      // ─── App tour buttons, or asking for the tour (server/tour.ts) ───
+      const tourMsgs = await handleTourTurn(userId, rawText);
+      if (tourMsgs && tourMsgs.length > 0) {
+        return res.json({ userMessage: userMsg, jaeMessage: tourMsgs[tourMsgs.length - 1] });
+      }
+
+      // ─── Guided goal setup — while it's open, Jai's first priority ───
+      // "That's not my goal, my goal is X" / "my why is Y" / a proposed fix + "yes".
+      const goalFix = await fixGoalFromChat(userId, rawText, safetyRecentMessages.filter((m) => m.sender === "user").map((m) => m.text)).catch((err) => { console.error("[GOAL] fixGoalFromChat:", err); return null; });
+      if (goalFix) {
+        const msg = await storage.createMessage({ userId, sender: "jae", text: goalFix });
+        return res.json({ userMessage: userMsg, jaeMessage: msg });
+      }
+      // "plant the damn thing" / "now set the goal": plant it now, if no goal yet.
+      const planted = moment.intent === "finish_goal"
+        ? await plantFromChat(userId, rawText, safetyRecentMessages.filter((m) => m.sender === "user").map((m) => m.text), moment.stake, { localDate: clientLocalDate, userTimezone: clientTimezone }).catch((err) => { console.error("[GOAL] plantFromChat:", err); return null; })
+        : null;
+      const setupReply = planted ?? await handleGoalSetupTurn(userId, rawText, { localDate: clientLocalDate, userTimezone: clientTimezone }, moment);
+      if (setupReply) {
+        const setupMsg = await storage.createMessage({ userId, text: setupReply.text, sender: "jae", messageType: setupReply.messageType });
+        // Setup done: once, offer to save the journal's main struggle.
+        // The struggle offer only at a calm (green) moment, after the planted
+        // message; the reply shown is the planted message itself.
+        if (setupReply.finished && moment.tension === "green") await postStruggleOffer(userId).catch(() => null);
+        return res.json({ userMessage: userMsg, jaeMessage: setupMsg, ...(setupReply.plantedGoalId ? { goalPlanted: true } : {}) });
+      }
+
+      // ─── A photo waiting on "Did you make or change this today?" ───
+      const photoReply = await resolveHeldPhotoReply(userId, rawText);
+      if (photoReply) {
+        const photoMsg = await storage.createMessage({ userId, text: photoReply.text, sender: "jae" });
+        return res.json({ userMessage: userMsg, jaeMessage: photoMsg, ...(photoReply.waterAwarded ? { photoWaterAwarded: true } : {}) });
+      }
+
+      // First name only, and never an email typed into the Name field.
+      const name = ((user.name || "").trim().split(/\s+/)[0] || "").replace(/^.*@.*$/, "");
       const obstacle = user.struggles?.length ? user.struggles[0] : "";
       const waterLevel = user.waterLevel ?? 0;
       const treeStage = user.treeStage ?? 1;
@@ -474,37 +833,14 @@ export async function registerRoutes(
               return res.json({ userMessage: userMsg, jaeMessage: jaeMsg });
             }
 
-            await storage.createGoal({
-              userId,
-              title: pendingGoalText,
-              goalType: chosenType,
-              status: "active",
-              emotionalWhy: "",
-              focusArea: "",
-              metricType: "actions",
-              deadline: null,
-              baselineMetric: null,
-              targetMetric: null,
-              percentComplete: 0,
-              microHabit: "",
-              weeklyTarget: 3,
-              streakCount: 0,
-              momentumScore: 0,
-              consistencyRate: 0,
-              treeGrowthScore: 0,
-              isActive: 1,
+            const planted = await plantGoal(userId, {
+              goalType: chosenType, title: pendingGoalText,
+              localDate: clientLocalDate || todayStr(), userTimezone: clientTimezone,
             });
-
-            const clarGoalIndex = chosenType === "targeted" ? 0 : 1;
-            const clarUser = await storage.getUser(userId);
-            if (clarUser) {
-              const clarGoals = [...(clarUser.goals || [])];
-              while (clarGoals.length <= clarGoalIndex) clarGoals.push("");
-              clarGoals[clarGoalIndex] = pendingGoalText;
-              await storage.updateUser(userId, { goals: clarGoals });
+            if (!planted.ok) {
+              const jaeMsg = await storage.createMessage({ userId, text: `${greeting}${planted.message}`, sender: "jae" });
+              return res.json({ userMessage: userMsg, jaeMessage: jaeMsg });
             }
-
-            await storage.createEntry({ userId, date: clientLocalDate || todayStr(), summary: `Goal planted: ${pendingGoalText}`, mood: "neutral", ...(clientTimezone ? { userTimezone: clientTimezone } : {}) });
 
             const typeLabel = chosenType === "targeted" ? "Targeted Goal" : "Identity Goal";
             jaeText = `${greeting}${typeLabel} planted: "${pendingGoalText}".\n\nYour goal has been planted. Check the Growth tab to see your seed. Every action you take from here adds water and helps it grow.`;
@@ -533,7 +869,7 @@ export async function registerRoutes(
           const emoji = stageEmoji[assessment.stage] || "";
           const weakest = getWeakestHeartbeat(answers);
 
-          const wl = weakest.label.toLowerCase();
+          const wl = weakest.label;
           const ws = weakest.score.toFixed(1);
 
           if (asksStage) {
@@ -784,13 +1120,21 @@ export async function registerRoutes(
         { re: /^plant identity:\s*(.+)/i, extract: 1, forceIdentity: true },
         { re: /^set identity goal:\s*(.+)/i, extract: 1, forceIdentity: true },
         { re: /^my goal is\s+(.+)/i, extract: 1 },
+        // Natural language variants
+        { re: /^i want to set (?:a )?goal (?:to |for )?(.+)/i, extract: 1 },
+        { re: /^i(?:'d| would) like to set (?:a )?goal (?:to |for )?(.+)/i, extract: 1 },
+        { re: /^i want to create (?:a )?goal (?:to |for )?(.+)/i, extract: 1 },
+        { re: /^(?:create|add) (?:a )?goal:?\s*(.+)/i, extract: 1 },
+        { re: /^(?:i want to )?plant (?:a )?(?:new )?goal:?\s*(.+)/i, extract: 1 },
+        { re: /^(?:my goal|my new goal) (?:is|will be):?\s*(.+)/i, extract: 1 },
+        { re: /^set (?:a )?goal:?\s*(.+)/i, extract: 1 },
       ];
 
       let goalSaveMatch: { text: string; forceIdentity?: boolean } | null = null;
       for (const p of goalSavePatterns) {
         const m = rawText.match(p.re);
         if (m && m[p.extract]) {
-          goalSaveMatch = { text: m[p.extract].trim(), forceIdentity: !!(p as any).forceIdentity };
+          goalSaveMatch = { text: m[p.extract].trim().replace(/[.!?,]+$/, ""), forceIdentity: !!(p as any).forceIdentity };
           break;
         }
       }
@@ -804,10 +1148,16 @@ export async function registerRoutes(
       const isLog =
         /^log:/i.test(textLower) ||
         /^logged:/i.test(textLower) ||
-        /^i (did|walked|ran|worked out|trained|lifted|completed|finished|read|wrote|practiced)/i.test(textLower) ||
-        /today i (did|walked|ran|worked out|trained|lifted|completed|finished|read|wrote|practiced)/i.test(textLower);
+        // Whole words only: "I didn't say…" / "i didnt" are not reported actions.
+        /^i (did|walked|ran|worked out|trained|lifted|completed|finished|read|wrote|practiced)\b(?!n'?t)/i.test(textLower) ||
+        /today i (did|walked|ran|worked out|trained|lifted|completed|finished|read|wrote|practiced)\b(?!n'?t)/i.test(textLower);
 
-      if (asksGoal || asksObstacle) {
+      // Canned branches step aside when the moment needs a real answer.
+      const answerMoment = ANSWER_THE_MOMENT.has(moment.state);
+      // Goal/obstacle questions are answered by Jai from the real goal state
+      // (jaeCoach GOAL STATE), not from canned status lines.
+      const cannedGoalStatus = false;
+      if (cannedGoalStatus && (asksGoal || asksObstacle) && !answerMoment) {
         let goalStatusText = "";
         if (targetedGoal && untargetedGoal) {
           const goalBothPresent = [
@@ -981,43 +1331,14 @@ export async function registerRoutes(
           }
         }
 
-        const newGoal = await storage.createGoal({
-          userId,
-          title: goalText,
-          goalType,
-          status: "active",
-          emotionalWhy: "",
-          focusArea: "",
-          metricType: "actions",
-          deadline,
-          baselineMetric,
-          targetMetric,
-          percentComplete: 0,
-          microHabit: "",
-          weeklyTarget: 3,
-          streakCount: 0,
-          momentumScore: 0,
-          consistencyRate: 0,
-          treeGrowthScore: 0,
-          isActive: 1,
+        const planted = await plantGoal(userId, {
+          goalType, title: goalText, deadline, baselineMetric, targetMetric,
+          localDate: clientLocalDate || todayStr(), userTimezone: clientTimezone,
         });
-
-        const goalIndex = goalType === "targeted" ? 0 : 1;
-        const currentUser = await storage.getUser(userId);
-        if (currentUser) {
-          const updatedGoals = [...(currentUser.goals || [])];
-          while (updatedGoals.length <= goalIndex) updatedGoals.push("");
-          updatedGoals[goalIndex] = goalText;
-          await storage.updateUser(userId, { goals: updatedGoals });
+        if (!planted.ok) {
+          const jaeMsg = await storage.createMessage({ userId, text: `${greeting}${planted.message}`, sender: "jae" });
+          return res.json({ userMessage: userMsg, jaeMessage: jaeMsg });
         }
-
-        await storage.createEntry({
-          userId,
-          date: clientLocalDate || todayStr(),
-          summary: `Goal planted: ${goalText}`,
-          mood: "neutral",
-          ...(clientTimezone ? { userTimezone: clientTimezone } : {}),
-        });
 
         const typeLabel = goalType === "targeted" ? "Targeted Goal" : "Identity Goal";
         const confirmLines: string[] = [`${greeting}${typeLabel} planted: "${goalText}".`];
@@ -1087,26 +1408,16 @@ export async function registerRoutes(
         confirmLines.push(`\n${pick(saveFollowups)}`);
         jaeText = confirmLines.join("\n");
 
-      } else if (isLog) {
+      } else if (isLog && !answerMoment) {
         const logConfirms = [
-          `${greeting}logged.`,
-          `${greeting}tracked.`,
-          `${greeting}on the record.`,
-          `${greeting}added to the log.`,
-          `${greeting}captured.`,
-          `${greeting}entry saved.`,
-          `${greeting}noted and logged.`,
-          `${greeting}that's in the system now.`,
-          `${greeting}done. Added to your history.`,
-          `${greeting}another one on the board.`,
-          `${greeting}saved. The record grows.`,
-          `${greeting}recorded.`,
-          `${greeting}filed. Your effort is on paper now.`,
-          `${greeting}logged and counted.`,
-          `${greeting}proof, saved.`,
+          `${greeting}good. I've got that.`,
+          `${greeting}thanks for telling me.`,
+          `${greeting}that counts.`,
+          `${greeting}noted. That's real.`,
+          `${greeting}I see it.`,
         ];
-
-        const streakRef = streak > 0 ? ` Day ${streak + 1}.` : "";
+        // No "Day N" here: the streak counter isn't the goal's day.
+        const streakRef = "";
 
         const goalLogLines = [
           `Progress toward "${goal}".`,
@@ -1145,21 +1456,9 @@ export async function registerRoutes(
         const goalRef = goal ? pick(goalLogLines) : pick(noGoalLogLines);
 
         const obstacleLogLines = [
-          ` "${obstacle}" didn't win today.`,
-          ` You showed up despite "${obstacle}".`,
-          ` "${obstacle}" tried. You went anyway.`,
-          ` "${obstacle}" lost this round.`,
-          ` Today you beat "${obstacle}".`,
-          ` "${obstacle}" had no say in this one.`,
-          ` You moved past "${obstacle}".`,
-          ` "${obstacle}" got outworked.`,
-          ` Despite "${obstacle}", you delivered.`,
-          ` You chose action over "${obstacle}".`,
-          ` "${obstacle}" didn't stop you today.`,
-          ` "${obstacle}" took a loss.`,
-          ` You put in the work regardless of "${obstacle}".`,
-          ` "${obstacle}" showed up. You showed up harder.`,
-          ` Today, "${obstacle}" wasn't in charge.`,
+          ` You did it even with "${obstacle}" in the way.`,
+          ` "${obstacle}" didn't decide this one.`,
+          ` That happened alongside "${obstacle}", and that's worth noticing.`,
         ];
         const obstacleRef = obstacle ? pick(obstacleLogLines) : "";
 
@@ -1242,6 +1541,16 @@ export async function registerRoutes(
           .slice(0, 3)
           .map(c => ({ action: c.action, resolvedAt: c.resolvedAt }));
 
+        // The 8 newest Memory records of any kind — journal sessions (their
+        // own words), Memory Bank entries, and photos — so Jai never asks
+        // about something they already reported.
+        // Jai reads the distilled Memory cards (6-8 newest), not raw
+        // transcripts, plus recent photos.
+        const recentMemory = [
+          ...memoryContextLines(buildMemoryCards(allEntries as any, journalEntries as any), 7),
+          ...recentPhotoMemories.slice(0, 1).map((p: any) => `Photo (${p.dateKey}): ${photoSummary(p)}`.slice(0, 300)),
+        ];
+
         // Build the 6–8 record continuity context
         const continuityCtx = buildContinuityContext({
           recentCommitments: recentCommitments.map(c => ({
@@ -1258,11 +1567,13 @@ export async function registerRoutes(
             createdAt: e.createdAt,
             goalId: e.goalId,
           })),
+          // photo_memories stores analysis_json + water_awarded; a photo that
+          // earned water was a goal-aligned action.
           recentPhotoMemories: recentPhotoMemories.slice(0, 5).map((p: any) => ({
-            analysisResult: p.analysisResult,
+            analysisResult: photoSummary(p),
             dateKey: p.dateKey,
             createdAt: p.createdAt,
-            isGoalAligned: p.isGoalAligned,
+            isGoalAligned: (p.waterAwarded ?? 0) > 0,
           })),
           latestWeeklyReview: latestWeeklyReview ? {
             weekSummary: (latestWeeklyReview as any).weekSummary || (latestWeeklyReview as any).summary || null,
@@ -1314,10 +1625,32 @@ export async function registerRoutes(
             ? ((latestWeeklyReview as any).recommendedFocus || undefined)
             : undefined,
           groundingJournalInsights: journalInsights,
+          recentMemory,
+          moment,
+          afterSafety: afterSafety || undefined,
+          currentStep: ((targetedGoal as any)?.microHabit || (untargetedGoal as any)?.microHabit
+            || [...journalEntries].filter((e: any) => e.nextStep).sort((a: any, b: any) => b.dayNumber - a.dayNumber)[0]?.nextStep || undefined) ?? undefined,
+          setupPending: await pendingSetupForChat(userId, !angerNearby && !afterSafety).catch(() => undefined),
+          sessionJaiTexts: safetyRecentMessages
+            .filter((m) => m.sender === "jae" && m.createdAt && Date.now() - new Date(m.createdAt).getTime() < 12 * 60 * 60 * 1000)
+            .slice(-20).map((m) => m.text),
         });
 
         if (depthResult.text) {
           jaeText = depthResult.text;
+          // A brainstorm ends with one step on its own line ("Your step: …").
+          // Save it to Memory so the next check-in can ask about it.
+          const brainstormStep = jaeText.match(/^Your step:\s*(.+)$/m)?.[1]?.trim();
+          if (brainstormStep) {
+            await storage.createEntry({
+              userId,
+              goalId: targetedGoal?.id ?? untargetedGoal?.id ?? null,
+              date: clientLocalDate || todayStr(),
+              summary: `Step from a brainstorm with Jai: ${brainstormStep}`.slice(0, 200),
+              mood: "neutral",
+              ...(clientTimezone ? { userTimezone: clientTimezone } : {}),
+            }).catch((err) => console.error("[CHAT] brainstorm step save error:", err));
+          }
         } else {
           const result = generateJaeResponse(rawText, {
             name,
@@ -1351,6 +1684,11 @@ export async function registerRoutes(
 
       const classifications = classifyMultipleActions(rawText);
       const agg = aggregateClassifications(classifications);
+      // Only a real reported action earns water; sarcasm, complaints and
+      // questions never do ("I can't believe I'm getting this done").
+      if ((agg.primaryCategory === "VA" || agg.primaryCategory === "AR") && moment.state !== "reported_action" && moment.state !== "engaged") {
+        agg.primaryCategory = "RW";
+      }
 
       // --- PROGRESS CREDIBILITY VALIDATION ---
       // Runs immediately after TITAN classification, before any reward logic.
@@ -1397,6 +1735,7 @@ export async function registerRoutes(
       // increments and the reward engine processes it correctly.
       // Reward logic itself is NOT changed — this only affects the input label.
       let goalAwareOverrideApplied = false;
+      let reflectionSaved = false;
       if (entryQualification === "reflectionEntry") {
         const overrideGoal = targetedGoal || untargetedGoal;
         if (overrideGoal?.targetMetric && overrideGoal.targetMetric > 0) {
@@ -1470,6 +1809,8 @@ export async function registerRoutes(
       let waterAwarded = false;
       let waterGoalId: string | null = null;
       let growthResult: any = null;
+      // Garden water-bar state (same calculation as garden-summary) for the response.
+      let displayWater: ReturnType<typeof waterTransition> | null = null;
       let postUpdateAP: number | null = null;
       let apDelta = agg.totalActionPoints;
       // Goal-aware override: ensure baseline 3 AP so the reward engine creates the entry
@@ -1517,34 +1858,22 @@ export async function registerRoutes(
         const updatedCredits = { ...userCredits };
         updatedCredits[heartbeatKey] = (updatedCredits[heartbeatKey] || 0) + 1;
 
-        const lastVAMs = user.lastVerifiedActionAt ? new Date(user.lastVerifiedActionAt).getTime() : null;
-        const gapHours = lastVAMs ? (Date.now() - lastVAMs) / 3600000 : null;
-        let newStreak: number;
-        let newPreviousStreak: number = (user as any).previousStreak ?? 0;
-        if (gapHours === null || gapHours < 24) {
-          newStreak = streak + 1;
-        } else if (gapHours < 48) {
-          newStreak = streak;
-        } else {
-          newPreviousStreak = streak;
-          newStreak = 1;
-        }
-
-        console.log(`[STREAK] streakBefore: ${streak}, gapHoursComputed: ${gapHours !== null ? gapHours.toFixed(2) : "null (first VA)"}, streakAfter: ${newStreak}`);
-        finalStreak = newStreak;
-
+        // The Consistency Streak is no longer bumped per action here: it is
+        // recomputed from show-up days whenever an entry is saved
+        // (storage.refreshShowUpStreak), and read back below.
         await storage.updateUser(userId, {
           heartbeatCredits: updatedCredits as any,
           lastVerifiedActionAt: new Date(),
           consecutiveIOCount: 0,
           cBurnActive: 0,
-          streak: newStreak,
-          previousStreak: newPreviousStreak,
         } as any);
 
         console.log(`[STREAK] syncCompleted: true, userId: ${userId}`);
 
         const matchGoal = targetedGoal || untargetedGoal;
+        const growthBefore = matchGoal
+          ? computeDisplayGrowth(matchGoal, await storage.getEntries(userId), user)
+          : null;
 
         // --- CENTRAL REWARD ENGINE: single source of truth for AP/water/entry ---
         rewardResult = await processRewardTransaction({
@@ -1555,8 +1884,15 @@ export async function registerRoutes(
           actionType: agg.primaryCategory as RewardActionType,
           todayStr: clientLocalDate || todayStr(),
           userTimezone: clientTimezone,
+          waterUnits: weightedWaterUnits(user, agg.primaryCategory, heartbeatKey),
         });
 
+        if (matchGoal && growthBefore && rewardResult.success) {
+          const growthAfter = computeDisplayGrowth(matchGoal, await storage.getEntries(userId), user);
+          displayWater = waterTransition(growthBefore, growthAfter);
+        }
+
+        finalStreak = (await storage.getUser(userId))?.streak ?? finalStreak;
         if (rewardResult.postUpdateAP !== null) postUpdateAP = rewardResult.postUpdateAP;
         if (rewardResult.waterAwarded && rewardResult.growthResult) {
           waterAwarded = true;
@@ -1565,33 +1901,12 @@ export async function registerRoutes(
         }
 
         // --- REWARD VERIFICATION LOGGING ---
-        if (rewardResult.success && (agg.primaryCategory === "VA" || agg.primaryCategory === "AR")) {
-          try {
-            const debugEntries = await storage.getEntries(userId);
-            const matchGoalForDebug = targetedGoal || untargetedGoal;
-            const goalCreatedDebug = matchGoalForDebug?.createdAt
-              ? new Date(matchGoalForDebug.createdAt).toISOString().split("T")[0]
-              : "1970-01-01";
-            const entryCount = debugEntries.filter(
-              (e) => e.mood === "happy" && e.date >= goalCreatedDebug
-            ).length;
-            const prevGrowth = computeGrowthStateFromEntries(Math.max(0, entryCount - 1));
-            const newGrowth = computeGrowthStateFromEntries(entryCount);
-            const stageChanged = prevGrowth.seedStage !== newGrowth.seedStage;
-            const stageInfo = SEED_STAGE_INFO[newGrowth.seedStage] || SEED_STAGE_INFO[0];
-            console.log(`[DEBUG] REWARD_VERIFICATION | actionType=${agg.primaryCategory} | apAwarded=${rewardResult.apActuallyAwarded}`);
-            console.log(`  VA/AR entries toward goal: ${entryCount} (was ${entryCount - 1})`);
-            console.log(`  fillPercent: ${prevGrowth.fillPercent}% → ${newGrowth.fillPercent}%`);
-            console.log(`  cupsFilled: ${prevGrowth.cupsFilled} → ${newGrowth.cupsFilled}`);
-            if (stageChanged) {
-              const prevInfo = SEED_STAGE_INFO[prevGrowth.seedStage] || SEED_STAGE_INFO[0];
-              console.log(`  SEED STAGE CHANGE: stage ${prevGrowth.seedStage} (${prevInfo.name}) → stage ${newGrowth.seedStage} (${stageInfo.name})`);
-            } else {
-              console.log(`  seedStage: ${newGrowth.seedStage} (${stageInfo.name}) [unchanged]`);
-            }
-          } catch (debugErr) {
-            console.error("[DEBUG] REWARD_VERIFICATION log failed:", (debugErr as Error).message);
-          }
+        if (displayWater) {
+          console.log(
+            `[REWARD] GARDEN | actionType=${agg.primaryCategory} | apAwarded=${rewardResult.apActuallyAwarded} ` +
+            `| water=${displayWater.waterEvents} | fill=${displayWater.fillPercent}% | cups=${displayWater.cupsFilled} ` +
+            `| stage=${displayWater.seedStage} | cupJustFilled=${displayWater.cupJustFilled} | stageAdvanced=${displayWater.stageAdvanced}`
+          );
         }
 
         // --- PROGRESS MODE: Anime Celebration Engine ---
@@ -1695,7 +2010,11 @@ export async function registerRoutes(
           }
         }
         // Reflection Memory: store neutral entry for substantive RW/IO content
-        if (entryQualification === "reflectionEntry" && rawText.length >= 20) {
+        // — never pleasantries ("thanks", "ok cool"). No water either way.
+        if (entryQualification === "reflectionEntry" && rawText.length >= 20 && !isCasualChat(rawText) && !isNotReflection(rawText) && ["engaged", "reported_action", "stake", "frustrated_self"].includes(moment.state)
+          // An answer to the ask-first safety question is a clarifier, not a memory.
+          && !/do you mean you're done with the app|something heavier going on/.test(lastJai)) {
+          reflectionSaved = true;
           await storage.createEntry({
             userId,
             goalId: null,
@@ -1748,12 +2067,7 @@ export async function registerRoutes(
           try {
             const feedbackEntries = await storage.getEntries(userId);
             const pfUser = await storage.getUser(userId);
-            const goalCreated = mg.createdAt
-              ? new Date(mg.createdAt).toISOString().split("T")[0]
-              : "1970-01-01";
-            const completedUnits = feedbackEntries.filter(
-              (e) => e.mood === "happy" && e.date >= goalCreated
-            ).length;
+            const completedUnits = rewardedEntriesForGoal(mg, feedbackEntries).length;
 
             // Momentum Boost: active for user's first targeted goal until first cup fills
             const boostEligible = mg.goalType === "targeted" && pfUser && !pfUser.firstGoalMomentumUsed;
@@ -1881,6 +2195,12 @@ export async function registerRoutes(
         }
       }
 
+      // A real action with no goal to credit: Jai offers the guided goal setup
+      // (at most once per session) so the next one can count.
+      if (rewardResult.skipReason === "no_active_goal") {
+        await maybeOfferGoalSetup(req, userId).catch((err) => console.error("[GOAL_SETUP] offer after action error:", err));
+      }
+
       return res.json({
         userMessage: userMsg,
         jaeMessage: jaeMsg,
@@ -1894,6 +2214,19 @@ export async function registerRoutes(
           const cf = effectiveGrowth?.cupsFilled ?? (mg?.cupsFilled ?? 0);
           const ap = completionGrowthResult ? 0 : (postUpdateAP ?? ((mg?.actionPoints ?? 0) + apDelta));
           const fillPct = Math.min(100, Math.round(we * 10 + ap));
+          // Normal actions report the garden's own numbers so the chat water
+          // bar matches Home/Progress; the completion ceremony keeps its bonus.
+          if (displayWater && !completionGrowthResult) {
+            return {
+              awarded: rewardResult.success && rewardResult.apActuallyAwarded > 0 && !!mg,
+              goalId: mg?.id || null,
+              ...displayWater,
+              actionPointsAccumulated: rewardResult.apActuallyAwarded,
+              actionPointsNeeded: 10,
+              rewardTransaction: rewardResult.skipReason ?? "success",
+              progressFeedback,
+            };
+          }
           return {
             // awarded is TRUE when reward transaction succeeded OR when completion bonus fired
             awarded: (rewardResult.success && rewardResult.apActuallyAwarded > 0 && !!mg) || !!completionGrowthResult,
@@ -1912,12 +2245,48 @@ export async function registerRoutes(
           };
         })() : null,
         entryQualification,
+        reflectionSaved,
         goalCompleted,
       });
     } catch (err) {
       console.error(err);
       return res.status(500).json({ message: "Server error" });
     }
+  });
+
+  // ─── Support & Onboarding Agent (Agent 03) ────────────────────────────────
+  // Trust & Safety runs first on every inquiry, same as chat — a support
+  // question can carry distress language too, and that always wins.
+  app.post("/api/users/:userId/support/ask", async (req, res) => {
+    try {
+      const userId = req.params.userId;
+      const text = String(req.body?.text ?? "").trim();
+      if (!text) return res.status(400).json({ message: "Text is required" });
+
+      const user = await storage.getUser(userId);
+      if (!user) return res.status(404).json({ message: "User not found" });
+
+      const safety = await evaluateMessage(userId, text, [], "chat");
+      if (safety.triggered && safety.responseText) {
+        return res.json({ outcome: "safety", answer: safety.responseText });
+      }
+
+      const result = await classifySupportInquiry(userId, text);
+      return res.json(result);
+    } catch (err) {
+      console.error("[SUPPORT] ask error:", err);
+      return res.status(500).json({ message: "Support request failed" });
+    }
+  });
+
+  // Memory as cards (server/memoryCards.ts): one per journal session, chips
+  // for single moments, one "From chat" card per day. Stored records unchanged.
+  app.get("/api/users/:userId/memory-cards", async (req, res) => {
+    const [list, journal] = await Promise.all([
+      storage.getEntries(req.params.userId),
+      storage.getGroundingJournalEntries(req.params.userId),
+    ]);
+    return res.json(buildMemoryCards(list as any, journal as any));
   });
 
   app.get("/api/users/:userId/entries", async (req, res) => {
@@ -1933,7 +2302,7 @@ export async function registerRoutes(
   app.post("/api/users/:userId/confirm-progress", async (req, res) => {
     try {
       const { userId } = req.params;
-      const { rawText } = req.body;
+      const { rawText, localDate, userTimezone } = req.body;
       if (!rawText || typeof rawText !== "string" || !rawText.trim()) {
         return res.status(400).json({ message: "rawText required" });
       }
@@ -1941,20 +2310,23 @@ export async function registerRoutes(
       const user = await storage.getUser(userId);
       if (!user) return res.status(404).json({ message: "User not found" });
 
-      const todayStr = new Date().toISOString().split("T")[0];
       const goals = await storage.getActiveGoals(userId);
-      const targetedGoal = goals.find((g: any) => g.goalType === "targeted") || null;
-      const untargetedGoal = goals.find((g: any) => g.goalType === "identity") || null;
+      const targetedGoal = goals.find((g) => g.goalType === "targeted") || null;
+      const untargetedGoal = goals.find((g) => g.goalType === "untargeted") || null;
       const matchGoal = targetedGoal || untargetedGoal;
+      const growthBefore = matchGoal ? computeDisplayGrowth(matchGoal, await storage.getEntries(userId), user) : null;
 
       const VA_AP = 3;
+      const confirmHeartbeat = classifyMultipleActions(rawText.trim())[0]?.heartbeatCredit ?? null;
       const rewardResult = await processRewardTransaction({
         userId,
         rawText: rawText.trim(),
         apDelta: VA_AP,
         matchGoal: matchGoal || null,
         actionType: "VA",
-        todayStr,
+        todayStr: (typeof localDate === "string" && localDate) || todayStr(),
+        ...(typeof userTimezone === "string" && userTimezone ? { userTimezone } : {}),
+        waterUnits: weightedWaterUnits(user, "VA", confirmHeartbeat),
       });
 
       if (!rewardResult.success) {
@@ -1962,31 +2334,51 @@ export async function registerRoutes(
         return res.json({ awarded: false, rewardTransaction: rewardResult.skipReason, water: null });
       }
 
-      const gr = rewardResult.growthResult;
-      const ap = rewardResult.postUpdateAP ?? VA_AP;
-      const we = gr?.waterEvents ?? (matchGoal?.waterEvents ?? 0);
-      const fillPct = Math.min(100, Math.round(we * 10 + ap));
-
       console.log(`[CONFIRM] success | userId=${userId} | ap=${VA_AP} | waterAwarded=${rewardResult.waterAwarded} | text="${rawText.substring(0, 60)}"`);
+
+      // Every rewarded entry adds garden water, so report the garden's own
+      // numbers — the same ones Home and Progress show.
+      const water = matchGoal && growthBefore
+        ? waterTransition(growthBefore, computeDisplayGrowth(matchGoal, await storage.getEntries(userId), user))
+        : null;
 
       return res.json({
         awarded: true,
         rewardTransaction: "success",
-        water: {
-          awarded: rewardResult.waterAwarded && !!matchGoal,
-          goalId: rewardResult.waterGoalId || matchGoal?.id || null,
-          waterEvents: we,
-          cupsFilled: gr?.cupsFilled ?? (matchGoal?.cupsFilled ?? 0),
-          seedStage: gr?.seedStage ?? (matchGoal?.seedStage ?? 0),
-          cupJustFilled: gr?.cupJustFilled ?? false,
-          stageAdvanced: gr?.stageAdvanced ?? false,
-          fillPercent: fillPct,
-          preResetFillPercent: gr?.preResetFillPercent ?? fillPct,
-          actionPointsAccumulated: ap,
+        water: water ? {
+          awarded: true,
+          goalId: matchGoal!.id,
+          ...water,
+          actionPointsAccumulated: VA_AP,
           actionPointsNeeded: 10,
           rewardTransaction: "success",
-        },
+        } : null,
       });
+    } catch (err) {
+      console.error(err);
+      return res.status(500).json({ message: "Server error" });
+    }
+  });
+
+  // Heartbeat Trends (Premium): every assessment's Five Heartbeat scores in
+  // date order, so the client can show how each heartbeat moved over time.
+  app.get("/api/users/:userId/heartbeat-trends", async (req, res) => {
+    try {
+      const user = await storage.getUser(req.params.userId);
+      if (!user) return res.status(404).json({ message: "User not found" });
+      if (!getFeatureLimits(user).heartbeatTrends) {
+        return res.status(403).json({
+          message: "Heartbeat Trends are a Premium feature.",
+          upgradeRequired: true,
+          feature: "heartbeat_trends",
+        });
+      }
+      const history = await storage.getAssessments(user.id);
+      return res.json(history.map((a) => ({
+        date: a.createdAt,
+        totalScore: a.totalScore,
+        heartbeatScores: a.heartbeatScores,
+      })));
     } catch (err) {
       console.error(err);
       return res.status(500).json({ message: "Server error" });
@@ -2005,12 +2397,27 @@ export async function registerRoutes(
       if (
         !Array.isArray(answers) ||
         answers.length !== 10 ||
-        !answers.every((a: unknown) => typeof a === "number" && a >= 1 && a <= 6)
+        // The scale is 0–5 (Strongly Disagree → Strongly Agree): the buttons
+        // send 0–5, the total is out of 50, and the stage bands are 0–15 /
+        // 16–30 / 31–45 / 46–50.
+        !answers.every((a: unknown) => typeof a === "number" && Number.isInteger(a) && a >= 0 && a <= 5)
       ) {
-        return res.status(400).json({ message: "answers must be an array of 10 numbers between 1 and 6" });
+        return res.status(400).json({ message: "answers must be an array of 10 whole numbers from 0 to 5" });
       }
 
       const previousAssessment = await storage.getLatestAssessment(userId);
+
+      // The first assessment is free; retaking it (Monthly Recalibration) is Premium.
+      if (previousAssessment) {
+        const assessUser = await storage.getUser(userId);
+        if (assessUser && !getFeatureLimits(assessUser).monthlyRecalibration) {
+          return res.status(403).json({
+            message: "Recalibrating your Five Heartbeats is a Premium feature.",
+            upgradeRequired: true,
+            feature: "monthly_recalibration",
+          });
+        }
+      }
 
       const totalScore = answers.reduce((sum: number, v: number) => sum + v, 0);
 
@@ -2048,13 +2455,7 @@ export async function registerRoutes(
         const prevScore = previousAssessment.totalScore;
         const scoreDelta = totalScore - prevScore;
         const prevScores = (previousAssessment.heartbeatScores as Record<string, number>) || {};
-        const HB_LABELS: Record<string, string> = {
-          clarity: "Clarity of Vision",
-          consistency: "Consistency",
-          mindset: "Mindset",
-          adaptation: "Adaptation",
-          courage: "Courageous Action",
-        };
+        const HB_LABELS: Record<string, string> = HEARTBEAT_NAMES;
         const improvements = Object.entries(heartbeatScores)
           .filter(([k, v]) => prevScores[k] !== undefined && v > prevScores[k])
           .map(([k, v]) => `${HB_LABELS[k] ?? k} (${prevScores[k]} → ${v})`);
@@ -2093,11 +2494,12 @@ export async function registerRoutes(
 
       const distinctDates = new Set(allEntries.map((e) => e.date));
 
-      const now = new Date();
-      const sevenDaysAgo = new Date(now);
-      sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
-      const windowStart = sevenDaysAgo.toISOString().split("T")[0];
-      const todayDate = now.toISOString().split("T")[0];
+      // The client passes its own calendar day; fall back to the server's.
+      const localDate = typeof req.query.localDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.localDate)
+        ? req.query.localDate
+        : todayStr();
+      const todayDate = localDate;
+      const windowStart = shiftDateStr(localDate, -6);
 
       let weeklyActiveDays = 0;
       Array.from(distinctDates).forEach((d) => {
@@ -2105,6 +2507,7 @@ export async function registerRoutes(
       });
 
       const weeklyWaterLevelPercent = Math.round(Math.min((weeklyActiveDays / 7) * 100, 100));
+      const showUp = computeShowUpStreak(Array.from(distinctDates), todayDate);
 
       const lifetimeActiveDays = distinctDates.size;
 
@@ -2137,6 +2540,9 @@ export async function registerRoutes(
       return res.json({
         weeklyWaterLevelPercent,
         weeklyActiveDays,
+        currentStreak: showUp.current,
+        previousStreak: showUp.previous,
+        activeToday: showUp.activeToday,
         lifetimeActiveDays,
         seedStageName,
         seedStageDescription,
@@ -2178,66 +2584,27 @@ export async function registerRoutes(
         return res.status(400).json({ message: "goalType must be 'targeted' or 'untargeted'" });
       }
 
-      const user = await storage.getUser(userId);
-      if (!user) return res.status(404).json({ message: "User not found" });
-
-      const activeGoals = await storage.getActiveGoals(userId);
-      const existingOfType = activeGoals.find((g) => g.goalType === goalType);
-
-      if (existingOfType) {
-        const msg = goalType === "targeted"
-          ? "You already have an active targeted goal. Complete or archive it before starting another."
-          : "Focus builds growth. Complete or archive your current identity goal before adding another.";
-        return res.status(409).json({ message: msg });
-      }
-
-      const limits = getFeatureLimits(user);
-      if (activeGoals.length >= limits.maxGoals) {
-        return res.status(403).json({
-          message: "Upgrade to Premium to plant a second goal.",
-          upgradeRequired: true,
-          feature: "dual_goals",
+      const planted = await plantGoal(userId, {
+        goalType,
+        title: req.body.title || "",
+        emotionalWhy: req.body.emotionalWhy,
+        focusArea: req.body.focusArea,
+        metricType: req.body.metricType,
+        deadline: req.body.deadline,
+        baselineMetric: req.body.baselineMetric,
+        targetMetric: req.body.targetMetric,
+        microHabit: req.body.microHabit,
+        weeklyTarget: req.body.weeklyTarget,
+        localDate: req.body?.localDate,
+        userTimezone: req.body?.userTimezone,
+      });
+      if (!planted.ok) {
+        return res.status(planted.status).json({
+          message: planted.message,
+          ...(planted.upgradeRequired ? { upgradeRequired: true, feature: "dual_goals" } : {}),
         });
       }
-
-      const data = {
-        userId,
-        title: req.body.title || "",
-        goalType,
-        status: "active" as const,
-        emotionalWhy: req.body.emotionalWhy || "",
-        focusArea: req.body.focusArea || "",
-        metricType: req.body.metricType || "actions",
-        deadline: req.body.deadline || null,
-        baselineMetric: req.body.baselineMetric ?? null,
-        targetMetric: req.body.targetMetric ?? null,
-        percentComplete: 0,
-        microHabit: req.body.microHabit || "",
-        weeklyTarget: req.body.weeklyTarget ?? 3,
-        streakCount: 0,
-        momentumScore: 0,
-        consistencyRate: 0,
-        treeGrowthScore: 0,
-        isActive: 1,
-      };
-
-      const goal = await storage.createGoal(data);
-
-      const apiGoalIndex = goalType === "targeted" ? 0 : 1;
-      const apiGoals = [...(user.goals || [])];
-      while (apiGoals.length <= apiGoalIndex) apiGoals.push("");
-      apiGoals[apiGoalIndex] = data.title;
-      await storage.updateUser(userId, { goals: apiGoals });
-
-      const goalLocalDate = (req.body?.localDate as string | undefined) || new Date().toLocaleDateString("en-CA");
-      await storage.createEntry({
-        userId,
-        date: goalLocalDate,
-        summary: `Goal planted: ${data.title}`,
-        mood: "neutral",
-        ...(req.body?.userTimezone ? { userTimezone: req.body.userTimezone } : {}),
-      });
-
+      const goal = planted.goal;
       return res.json(goal);
     } catch (err) {
       console.error(err);
@@ -2309,6 +2676,7 @@ export async function registerRoutes(
         date: logLocalDate,
         summary,
         mood,
+        ...(req.body?.userTimezone ? { userTimezone: req.body.userTimezone } : {}),
       });
 
       const goalEntries = await storage.getEntriesByGoalId(goal.id);
@@ -2324,10 +2692,10 @@ export async function registerRoutes(
       if (goal.goalType === "untargeted") {
         const distinctDates = new Set(goalEntries.map((e) => e.date));
         const now = new Date();
-        const sevenDaysAgo = new Date(now);
-        sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
-        const windowStart = sevenDaysAgo.toISOString().split("T")[0];
-        const today = todayStr();
+        // "Today" is the user's own calendar day (entries are stamped with it),
+        // so an evening log in a US timezone doesn't read as tomorrow in UTC.
+        const today = logLocalDate;
+        const windowStart = shiftDateStr(today, -6);
 
         let weeklyActive = 0;
         distinctDates.forEach((d) => {
@@ -2338,11 +2706,8 @@ export async function registerRoutes(
 
         const allDates = Array.from(distinctDates).sort();
         let streak = 0;
-        const todayD = new Date(today);
         for (let i = 0; i < 365; i++) {
-          const checkDate = new Date(todayD);
-          checkDate.setDate(checkDate.getDate() - i);
-          const checkStr = checkDate.toISOString().split("T")[0];
+          const checkStr = shiftDateStr(today, -i);
           if (distinctDates.has(checkStr)) {
             streak++;
           } else {
@@ -2411,26 +2776,15 @@ export async function registerRoutes(
       };
 
       for (const goal of activeGoals) {
-        // Count happy entries since this goal was created.
-        const goalCreatedAt = goal.createdAt ? new Date(goal.createdAt).toISOString().split("T")[0] : "1970-01-01";
-        const happyEntryCount = allEntries.filter(
-          (e) => e.mood === "happy" && e.date >= goalCreatedAt
-        ).length;
-
-        // Momentum Boost: active on the user's first targeted goal until first cup fills.
-        const boostEligible = goal.goalType === "targeted" && userRecord && !userRecord.firstGoalMomentumUsed;
-        const momentumBoostActive = !!boostEligible && happyEntryCount < BOOST_FIRST_CUP_THRESHOLD;
+        // Growth state from rewarded entries (Momentum Boost applied on the
+        // user's first targeted goal until the first cup fills).
+        const growth = computeDisplayGrowth(goal, allEntries, userRecord);
+        const { waterEvents, cupsFilled, seedStage, fillPercent, momentumBoostActive } = growth;
 
         // Expire boost in DB when first cup threshold is crossed (fire-and-forget)
-        if (boostEligible && happyEntryCount >= BOOST_FIRST_CUP_THRESHOLD && userRecord && !userRecord.firstGoalMomentumUsed) {
+        if (growth.boostEligible && growth.waterCount >= BOOST_FIRST_CUP_THRESHOLD) {
           storage.updateUser(userId, { firstGoalMomentumUsed: true } as any).catch(() => {});
         }
-
-        // Growth state: use boosted or normal computation.
-        const growth = (boostEligible)
-          ? computeGrowthStateWithBoost(happyEntryCount)
-          : computeGrowthStateFromEntries(happyEntryCount);
-        const { waterEvents, cupsFilled, seedStage, fillPercent } = growth;
 
         const stageInfo = SEED_STAGE_INFO[seedStage] || SEED_STAGE_INFO[0];
 
@@ -2511,6 +2865,7 @@ export async function registerRoutes(
       const userId = req.params.userId;
       const activeGoals = await storage.getActiveGoals(userId);
       const allEntries = await storage.getEntries(userId);
+      const debugUser = await storage.getUser(userId);
 
       const STAGE_CUP_REQUIREMENTS: Record<number, number> = {
         1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 8,
@@ -2518,14 +2873,9 @@ export async function registerRoutes(
 
       const goals: any[] = [];
       for (const goal of activeGoals) {
-        const goalCreatedAt = goal.createdAt
-          ? new Date(goal.createdAt).toISOString().split("T")[0]
-          : "1970-01-01";
-        const happyEntries = allEntries.filter(
-          (e) => e.mood === "happy" && e.date >= goalCreatedAt
-        );
+        const happyEntries = rewardedEntriesForGoal(goal, allEntries);
         const entryCount = happyEntries.length;
-        const growth = computeGrowthStateFromEntries(entryCount);
+        const growth = computeDisplayGrowth(goal, allEntries, debugUser);
         const stageInfo = SEED_STAGE_INFO[growth.seedStage] || SEED_STAGE_INFO[0];
 
         const nextStage = growth.seedStage + 1;
@@ -2662,8 +3012,15 @@ export async function registerRoutes(
         balanceFeedback = ` Heartbeat imbalance detected: ${weakNames} below 15%. Distribution: Clarity ${balance.percentages.clarity}%, Consistency ${balance.percentages.consistency}%, Mindset ${balance.percentages.mindset}%, Adaptation ${balance.percentages.adaptation}%, Courage ${balance.percentages.courage}%.`;
       }
 
-      const analysis = await generateCollectiveAnalysis(goalProgress, directions, recentMessages);
-      const fullAnalysis = analysis + balanceFeedback;
+      // Premium gets Jai's full written analysis plus the heartbeat balance
+      // breakdown; Lite gets a plain summary of the same numbers.
+      let fullAnalysis: string;
+      if (getFeatureLimits(user).weeklyReviewDepth === "full") {
+        const analysis = await generateCollectiveAnalysis(goalProgress, directions, recentMessages);
+        fullAnalysis = analysis + balanceFeedback;
+      } else {
+        fullAnalysis = buildWeeklySummary(goalProgress, directions);
+      }
 
       const review = await storage.createWeeklyReview({
         userId,
@@ -2763,7 +3120,7 @@ export async function registerRoutes(
     const startTime = Date.now();
     try {
       const userId = req.params.userId;
-      const { photoUrl, caption, localDate, uploadAttemptId } = req.body;
+      const { photoUrl, caption, localDate, uploadAttemptId, contentHash, source, lastModified, capturedAt, userTimezone } = req.body;
 
       if (!photoUrl) return res.status(400).json({ ok: false, message: "photoUrl is required", code: "MISSING_PHOTO" });
 
@@ -2806,6 +3163,19 @@ export async function registerRoutes(
         photoUrl,
       });
 
+      const serveUrl = photoUrl.startsWith("/objects/")
+        ? `${req.protocol}://${req.get("host")}${photoUrl}`
+        : photoUrl;
+      const freshness = assessFreshness({
+        source: source === "camera" ? "camera" : source === "gallery" ? "gallery" : "unknown",
+        lastModified: typeof lastModified === "number" ? lastModified : null,
+        capturedAt: typeof capturedAt === "number" ? capturedAt : null,
+        localDate: dateKey,
+        timeZone: userTimezone,
+      });
+      const hash = typeof contentHash === "string" && /^[a-f0-9]{64}$/.test(contentHash) ? contentHash : null;
+      const sameImage = hash ? await storage.getPhotoMemoryByHash(userId, hash) : undefined;
+
       const photoMemory = await storage.createPhotoMemory({
         userId,
         messageId: photoMessage.id,
@@ -2813,31 +3183,44 @@ export async function registerRoutes(
         photoUrl,
         status: "pending_analysis",
         waterAwarded: 0,
-      });
-
-      await storage.createEntry({
-        userId,
-        date: dateKey,
-        summary: caption ? `📷 ${caption}` : "📷 Photo uploaded",
-        mood: "neutral",
+        contentHash: hash,
       });
 
       const activeGoals = await storage.getActiveGoals(userId);
       const targetedGoal = activeGoals.find((g) => g.goalType === "targeted");
       const untargetedGoal = activeGoals.find((g) => g.goalType === "untargeted");
+      const matchGoal = targetedGoal || untargetedGoal;
 
-      const serveUrl = photoUrl.startsWith("/objects/")
-        ? `${req.protocol}://${req.get("host")}${photoUrl}`
-        : photoUrl;
+      // Same image again: no second look, no water.
+      if (sameImage) {
+        const analysis = { ...(sameImage.analysisJson as any ?? {}), next_prompt: "" } as VisionAnalysisResult;
+        const decision = decidePhotoWater({ hasGoal: !!matchGoal, duplicate: true, confidence: 0, relevant: false, evidence: "unknown", needsContext: false, freshness });
+        const text = photoReplyText(decision, analysis);
+        await logPhotoDecision(photoMemory, analysis, decision, { jaiResponse: text, freshness, source: String(source || "unknown"), serveUrl });
+        await storage.updateMessage(photoMessage.id, { status: "analyzed", analysisJson: { ...analysis, water_award: 0 } as any });
+        const jaeResponse = await storage.createMessage({ userId, text, sender: "jae", messageType: "text", status: "sent" });
+        console.log(`[PHOTO] duplicate of ${sameImage.id} | 0 water`);
+        return res.json({ ok: true, validation: { status: "duplicate", reason: decision.reason }, photoMessage, jaeResponse, analysis, photoMemory, water: null });
+      }
 
-      let analysis;
+      // The hidden calendar entry for the photo — promoted only if it earns water.
+      const photoEntry = await storage.createEntry({
+        userId,
+        date: dateKey,
+        summary: caption ? `📷 ${caption}` : "📷 Photo uploaded",
+        mood: "neutral",
+      });
+      await storage.updatePhotoMemory(photoMemory.id, { entryId: photoEntry.id });
+
+      let analysis: VisionAnalysisResult;
       try {
         analysis = await analyzePhoto(
           serveUrl,
           caption || "",
           targetedGoal?.title || null,
           untargetedGoal?.title || null,
-          user.name || ""
+          user.name || "",
+          matchGoal ? { goalWhy: matchGoal.emotionalWhy, recentMemory: await photoMemoryLines(userId) } : {},
         );
       } catch (analysisErr: any) {
         console.error(`[PHOTO] Vision analysis failed after ${Date.now() - startTime}ms:`, analysisErr?.message || analysisErr);
@@ -2854,128 +3237,56 @@ export async function registerRoutes(
         };
       }
 
-      const validConfidence = typeof analysis.confidence === "number" ? analysis.confidence : 0;
-      const validActionType = analysis.action_type || "unknown_or_irrelevant";
-
-      let validationStatus: "valid" | "invalid" | "unclear" = "invalid";
-      let validationReason = "";
-
-      if (validActionType === "unknown_or_irrelevant" || validConfidence < 0.60) {
-        validationStatus = "invalid";
-        validationReason = analysis.water_reason || "Image does not show a recognizable goal-aligned action.";
-      } else if (validConfidence >= 0.60 && validConfidence < 0.75) {
-        validationStatus = "unclear";
-        validationReason = analysis.water_reason || "Image may show an action but confidence is too low to verify.";
-      } else {
-        validationStatus = "valid";
-        validationReason = analysis.water_reason || "Verified goal-aligned action detected.";
-      }
-
-      const validation = { status: validationStatus, reason: validationReason };
-      console.log(`[PHOTO] Validation: status=${validationStatus} confidence=${validConfidence} actionType=${validActionType}`);
-
-      let photoAP = 0;
-      if (validationStatus === "valid") {
-        photoAP = analysis.proof_level >= 2 ? 3 : 2;
-      }
-
-      analysis.water_award = photoAP;
-      analysis.action_points = photoAP;
-
-      await storage.updateMessage(photoMessage.id, {
-        status: "analyzed",
-        analysisJson: analysis as any,
+      const decision = decidePhotoWater({
+        hasGoal: !!matchGoal,
+        duplicate: false,
+        confidence: typeof analysis.confidence === "number" ? analysis.confidence : 0,
+        relevant: (analysis.action_type || "unknown_or_irrelevant") !== "unknown_or_irrelevant",
+        evidence: analysis.evidence_type ?? "unknown",
+        needsContext: analysis.needs_context === true,
+        freshness,
       });
+      const jaeText = photoReplyText(decision, analysis);
+      const loggedMemory = { ...photoMemory, entryId: photoEntry.id };
+      await logPhotoDecision(loggedMemory, analysis, decision, { jaiResponse: jaeText, freshness, source: String(source || "unknown"), serveUrl });
+      analysis.water_award = decision.water;
+      await storage.updateMessage(photoMessage.id, { status: "analyzed", analysisJson: analysis as any });
+      console.log(`[PHOTO] decision=${decision.result} | confidence=${analysis.confidence} | evidence=${analysis.evidence_type} | freshness=${freshness} | source=${source || "unknown"} | water=${decision.water} | ${decision.reason}`);
 
-      await storage.updatePhotoMemory(photoMemory.id, {
-        status: "analyzed",
-        analysisJson: analysis as any,
-        waterAwarded: analysis.water_award,
-        waterReason: analysis.water_reason,
-        tags: analysis.tags || [],
-      });
-
-      let photoWaterAwarded = false;
-      let photoGrowthResult: any = null;
-      if (photoAP > 0) {
-        const matchGoal = targetedGoal || untargetedGoal;
-        if (matchGoal) {
-          const effectiveAP = user.cBurnActive ? 0 : photoAP;
-          const currentAP = matchGoal.actionPoints || 0;
-          const { waterUnits, remainingAP } = computeWaterFromAP(currentAP, effectiveAP);
-
-          if (waterUnits > 0) {
-            const gr = computeGrowthUpdate(
-              matchGoal.waterEvents,
-              matchGoal.cupsFilled,
-              matchGoal.seedStage,
-              waterUnits
-            );
-            photoGrowthResult = gr;
-            photoWaterAwarded = true;
-            await storage.updateGoal(matchGoal.id, {
-              actionPoints: remainingAP,
-              waterEvents: gr.waterEvents,
-              cupsFilled: gr.cupsFilled,
-              seedStage: gr.seedStage,
-            });
-          } else if (effectiveAP > 0) {
-            await storage.updateGoal(matchGoal.id, {
-              actionPoints: remainingAP,
-            });
-          }
-
-          const userCredits = (user.heartbeatCredits || { clarity: 0, consistency: 0, mindset: 0, adaptation: 0, courage: 0 }) as HeartbeatCredits;
-          const hbKey = analysis.action_type?.includes("courage") ? "courage" as HeartbeatKey : "consistency" as HeartbeatKey;
-          const updatedCredits = { ...userCredits, [hbKey]: (userCredits[hbKey] || 0) + 1 };
-          await storage.updateUser(userId, {
-            heartbeatCredits: updatedCredits as any,
-            lastVerifiedActionAt: new Date(),
-            consecutiveIOCount: 0,
-            cBurnActive: 0,
-          } as any);
-
-          console.log(`[TITAN-PHOTO] apDelta=${effectiveAP} | heartbeat=${hbKey} | goalAP=${remainingAP} | waterUnits=${waterUnits} | cBurnWasActive=${!!user.cBurnActive}`);
+      let photoDisplayWater: ReturnType<typeof waterTransition> | null = null;
+      if (decision.result === "approved" && matchGoal) {
+        const growthBefore = computeDisplayGrowth(matchGoal, await storage.getEntries(userId), user);
+        const reward = await rewardPhoto(user, loggedMemory, analysis, matchGoal, dateKey);
+        if (reward.success) {
+          photoDisplayWater = waterTransition(growthBefore, computeDisplayGrowth(matchGoal, await storage.getEntries(userId), user));
         }
       }
 
-      const matchGoalForPhoto = targetedGoal || untargetedGoal;
-      const effectivePhotoAP = user.cBurnActive ? 0 : photoAP;
-      const photoWaterAck = (effectivePhotoAP > 0 && matchGoalForPhoto) ? " Water added to your cup." : "";
       const jaeResponse = await storage.createMessage({
         userId,
-        text: analysis.next_prompt + photoWaterAck,
+        text: jaeText,
         sender: "jae",
         messageType: "text",
         status: "sent",
         analysisJson: analysis as any,
       });
 
-      console.log(`[PHOTO] Complete: ${Date.now() - startTime}ms | validation=${validationStatus} | AP=${photoAP} | water_award=${analysis.water_award}`);
+      // No goal yet: Jai starts the guided goal setup right after.
+      if (decision.result === "held_no_goal") {
+        await startGoalSetup(userId, "chat").catch((err) => console.error("[PHOTO] goal setup start error:", err));
+        (req.session as any).goalOfferAt = Date.now();
+      }
+
+      console.log(`[PHOTO] Complete: ${Date.now() - startTime}ms | decision=${decision.result}`);
 
       return res.json({
         ok: true,
-        validation,
+        validation: { status: decision.result, reason: decision.reason },
         photoMessage,
         jaeResponse,
         analysis,
-        photoMemory,
-        water: (effectivePhotoAP > 0 && matchGoalForPhoto) ? (() => {
-          const mg = matchGoalForPhoto;
-          const we = photoGrowthResult?.waterEvents ?? (mg?.waterEvents ?? 0);
-          const cf = photoGrowthResult?.cupsFilled ?? (mg?.cupsFilled ?? 0);
-          const ap = photoGrowthResult ? 0 : ((mg?.actionPoints ?? 0) + effectivePhotoAP);
-          const remainAP = photoGrowthResult ? ((mg?.actionPoints ?? 0) + effectivePhotoAP) % 10 : ap;
-          const fillPct = Math.min(100, Math.round(we * 10 + remainAP));
-          return {
-            awarded: true,
-            fillPercent: fillPct,
-            cupsFilled: cf,
-            cupJustFilled: photoGrowthResult?.cupJustFilled ?? false,
-            stageAdvanced: photoGrowthResult?.stageAdvanced ?? false,
-            preResetFillPercent: photoGrowthResult?.preResetFillPercent ?? fillPct,
-          };
-        })() : null,
+        photoMemory: loggedMemory,
+        water: photoDisplayWater ? { awarded: true, ...photoDisplayWater } : null,
       });
     } catch (err: any) {
       console.error(`[PHOTO] Error after ${Date.now() - startTime}ms:`, err?.message || err);
@@ -2986,7 +3297,8 @@ export async function registerRoutes(
   app.get("/api/users/:userId/photo-memories", async (req, res) => {
     try {
       const memories = await storage.getPhotoMemories(req.params.userId);
-      return res.json(memories);
+      // A repeat of an earlier image is logged but shown once.
+      return res.json(memories.filter((m) => m.status !== "duplicate"));
     } catch (err) {
       console.error(err);
       return res.status(500).json({ message: "Failed to get photo memories" });
@@ -3005,19 +3317,73 @@ export async function registerRoutes(
 
   app.get("/api/stripe/config", (_req, res) => {
     const configured = !!(process.env.STRIPE_SECRET_KEY && process.env.STRIPE_PRICE_ID);
-    return res.json({ configured });
+    // Annual needs both prices so graduates never fall back to the standard annual price.
+    const annualAvailable = configured && !!process.env.STRIPE_PRICE_ID_ANNUAL && !!process.env.STRIPE_PRICE_ID_REBUILD_ANNUAL;
+    const rebuildPurchaseAvailable = !!(process.env.STRIPE_SECRET_KEY && process.env.STRIPE_PRICE_ID_REBUILD_PROGRAM);
+    return res.json({ configured, annualAvailable, rebuildPurchaseAvailable });
+  });
+
+  // One-time purchase of the 7-Day Rebuild (price: shared/pricing.ts) (Stripe "payment" mode).
+  // Access is granted by the webhook (checkout.session.completed), never here.
+  app.post("/api/users/:userId/stripe/create-rebuild-checkout", async (req, res) => {
+    const userId = req.params.userId;
+    const stripeKey = process.env.STRIPE_SECRET_KEY;
+    const rebuildProgramPriceId = process.env.STRIPE_PRICE_ID_REBUILD_PROGRAM;
+
+    if (!stripeKey || !rebuildProgramPriceId) {
+      console.warn("[CONFIG_WARNING] Rebuild checkout requested but STRIPE_SECRET_KEY or STRIPE_PRICE_ID_REBUILD_PROGRAM is not set.");
+      return res.status(503).json({
+        message: "Rebuild purchase is not available yet. Please check back soon.",
+        configError: true,
+      });
+    }
+
+    try {
+      const user = await storage.getUser(userId);
+      if (!user) return res.status(404).json({ message: "User not found" });
+      if (hasRebuildAccess(user)) {
+        return res.status(409).json({ message: "You already have access to the 7-Day Rebuild." });
+      }
+
+      const Stripe = (await import("stripe")).default;
+      const stripe = new Stripe(stripeKey, { apiVersion: "2025-04-30.basil" } as any);
+      const baseUrl = process.env.APP_BASE_URL || `${req.protocol}://${req.get("host")}`;
+
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
+        payment_method_types: ["card"],
+        line_items: [{ price: rebuildProgramPriceId, quantity: 1 }],
+        ...(user.stripeCustomerId
+          ? { customer: user.stripeCustomerId }
+          : { customer_email: user.email ?? undefined, customer_creation: "always" as const }),
+        client_reference_id: userId,
+        metadata: { userId, purchase: "rebuild" },
+        success_url: `${baseUrl}/rebuild?purchased=1`,
+        cancel_url: `${baseUrl}/rebuild`,
+      });
+
+      console.log(`[STRIPE] Rebuild checkout session created for user ${userId.slice(0, 8)}***`);
+      return res.json({ url: session.url });
+    } catch (err: any) {
+      console.error("[STRIPE] create-rebuild-checkout error:", err?.message || err);
+      return res.status(500).json({ message: "Could not start checkout. Please try again." });
+    }
   });
 
   app.post("/api/users/:userId/stripe/create-checkout", async (req, res) => {
     const userId = req.params.userId;
 
     const stripeKey = process.env.STRIPE_SECRET_KEY;
-    // [FLAGGED] Two price IDs needed:
-    //   STRIPE_PRICE_ID         → $17.99/mo standard rate
-    //   STRIPE_PRICE_ID_REBUILD → $15.99/mo rate for users who completed the paid Rebuild
-    // Both must be set up as recurring prices in your Stripe dashboard.
+    // Price IDs (created by scripts/seed-stripe-products.ts):
+    //   STRIPE_PRICE_ID                → $17.99/mo standard rate
+    //   STRIPE_PRICE_ID_REBUILD        → $15.99/mo rate for users who completed the paid Rebuild
+    //   STRIPE_PRICE_ID_ANNUAL         → $179.90/yr standard (10 × monthly)
+    //   STRIPE_PRICE_ID_REBUILD_ANNUAL → $159.90/yr Rebuild rate (10 × monthly)
     const standardPriceId = process.env.STRIPE_PRICE_ID;
     const rebuildPriceId = process.env.STRIPE_PRICE_ID_REBUILD;
+    const standardAnnualPriceId = process.env.STRIPE_PRICE_ID_ANNUAL;
+    const rebuildAnnualPriceId = process.env.STRIPE_PRICE_ID_REBUILD_ANNUAL;
+    const interval: "month" | "year" = req.body?.interval === "year" ? "year" : "month";
 
     if (!stripeKey || !standardPriceId) {
       console.warn(
@@ -3034,10 +3400,24 @@ export async function registerRoutes(
       const user = await storage.getUser(userId);
       if (!user) return res.status(404).json({ message: "User not found" });
 
-      // Select price based on whether user completed the paid Rebuild product
-      const priceId = (user as any).hasCompletedRebuild && rebuildPriceId
-        ? rebuildPriceId
-        : standardPriceId;
+      // Select price based on billing interval and whether user completed the Rebuild.
+      // Rebuild graduates only ever get the graduate price — never the standard one —
+      // and annual never silently falls back to monthly.
+      const isRebuildGrad = !!(user as any).hasCompletedRebuild;
+      const priceId = isRebuildGrad
+        ? (interval === "year" ? rebuildAnnualPriceId : rebuildPriceId)
+        : (interval === "year" ? standardAnnualPriceId : standardPriceId);
+
+      if (!priceId) {
+        const missing = `STRIPE_PRICE_ID${isRebuildGrad ? "_REBUILD" : ""}${interval === "year" ? "_ANNUAL" : ""}`;
+        console.warn(`[CONFIG_WARNING] Checkout requested but ${missing} is not set.`);
+        return res.status(503).json({
+          message: interval === "year"
+            ? "Annual billing is not available yet. Please choose monthly."
+            : "Payment processing is not configured. Please contact support.",
+          configError: true,
+        });
+      }
 
       // Dynamic import avoids bundling Stripe in non-payment code paths
       const Stripe = (await import("stripe")).default;
@@ -3057,11 +3437,48 @@ export async function registerRoutes(
         cancel_url: `${baseUrl}/profile`,
       });
 
-      console.log(`[STRIPE] Checkout session created for user ${userId.slice(0, 8)}***`);
+      console.log(`[STRIPE] Checkout session created for user ${userId.slice(0, 8)}*** | interval=${interval}`);
       return res.json({ url: session.url });
     } catch (err: any) {
       console.error("[STRIPE] create-checkout error:", err?.message || err);
       return res.status(500).json({ message: "Could not create checkout session. Please try again." });
+    }
+  });
+
+  // Billing & Subscription Agent (Phase 4) — user-initiated cancellations and
+  // plan management route through Stripe's own hosted Billing Portal.
+  // Stripe executes the cancellation itself; this agent never does.
+  app.post("/api/users/:userId/stripe/create-portal-session", async (req, res) => {
+    const userId = req.params.userId;
+    const stripeKey = process.env.STRIPE_SECRET_KEY;
+
+    if (!stripeKey) {
+      return res.status(503).json({
+        message: "Payment processing is not configured. Please contact support.",
+        configError: true,
+      });
+    }
+
+    try {
+      const user = await storage.getUser(userId);
+      if (!user) return res.status(404).json({ message: "User not found" });
+      if (!user.stripeCustomerId) {
+        return res.status(400).json({ message: "No billing account found for this user yet." });
+      }
+
+      const Stripe = (await import("stripe")).default;
+      const stripe = new Stripe(stripeKey, { apiVersion: "2025-04-30.basil" } as any);
+      const baseUrl = process.env.APP_BASE_URL || `${req.protocol}://${req.get("host")}`;
+
+      const session = await stripe.billingPortal.sessions.create({
+        customer: user.stripeCustomerId,
+        return_url: `${baseUrl}/profile`,
+      });
+
+      return res.json({ url: session.url });
+    } catch (err: any) {
+      console.error("[STRIPE] create-portal-session error:", err?.message || err);
+      return res.status(500).json({ message: "Could not open the billing portal. Please try again." });
     }
   });
 
@@ -3142,23 +3559,193 @@ export async function registerRoutes(
 
   // --- 3-Day Grounding Journal ---
 
+  // Pacing gate (server/journalPacing.ts): evening opens 8h after that day's
+  // morning or at 9 PM local, whichever is first; the next day's morning opens
+  // at 4 AM local the day after the previous evening. The browser sends its IANA time zone; fall back to the
+  // user's stored one, then UTC.
+  // What Jai needs from outside the journal itself: the weakest Heartbeat from
+  // the user's latest assessment (full locked name) and their opening
+  // intention (their goal for the 3 days).
+  async function journalAssessmentContext(
+    userId: string,
+    entries: { session: string; prompts: unknown }[],
+  ): Promise<{ weakestHeartbeat: { name: string; score: number } | null; intention: string | null }> {
+    const assessment = await storage.getLatestAssessment(userId).catch(() => undefined);
+    const key = assessment?.weakestHeartbeat || "";
+    const name = (HEARTBEAT_NAMES as Record<string, string>)[key];
+    const score = (assessment?.heartbeatScores as Record<string, number> | undefined)?.[key];
+    const intentionEntry = entries.find((e) => e.session === "intention");
+    const intention = ((intentionEntry?.prompts as { response?: string }[] | undefined)?.[0]?.response ?? "").trim();
+    return {
+      weakestHeartbeat: name && typeof score === "number" ? { name, score } : null,
+      intention: intention || null,
+    };
+  }
+
+  // Mirror a journal session to `entries` so Calendar/Memory Bank shows it —
+  // the journal has its own table, but Calendar only reads from `entries`.
+  async function mirrorJournalToCalendar(userId: string, dayNumber: number, session: string, keyTheme: string | null | undefined, localDate: string | undefined, nextStep?: string | null) {
+    const sessionLabel = session === "morning" ? "Morning" : session === "evening" ? "Evening" : "Grounding Statement";
+    try {
+      await storage.createEntry({
+        userId,
+        goalId: null,
+        date: localDate || todayStr(),
+        summary: `Grounding Journal — Day ${dayNumber} ${sessionLabel}${keyTheme ? `: ${keyTheme}` : ""}${nextStep ? ` · Your small step: ${nextStep}` : ""}`,
+        mood: "neutral",
+      });
+    } catch (calErr) {
+      console.error("[JOURNAL] calendar_entry_error:", (calErr as Error).message);
+    }
+  }
+
+  // Everything Jai sees from earlier sessions when writing a reflection:
+  // earlier days (with their answers, for the growth arc), today's morning
+  // (answers plus the follow-up where they often set a step), last night's
+  // step, and the latest step for the grounding statement.
+  function journalReflectionContext(
+    previous: GroundingJournalEntry[], dayNumber: number, session: string,
+  ) {
+    // An answer that raised a safety check isn't carried into later days.
+    const answers = (e: GroundingJournalEntry) => {
+      const rs = ((e.prompts as { prompt: string; response: string }[]) ?? []).map((p) => p.response).filter(Boolean);
+      const flagged = e.safetyTier ? new Set(flaggedResponses(rs)) : new Set<string>();
+      return rs.filter((r) => !flagged.has(r)).join(" / ");
+    };
+    const morning = session === "evening" ? previous.find((e) => e.dayNumber === dayNumber && e.session === "morning") : undefined;
+    const latestStep = [...previous].filter((e) => e.session === "evening" && e.nextStep).sort((a, b) => b.dayNumber - a.dayNumber)[0]?.nextStep ?? null;
+    return {
+      previousEntries: previous.filter((e) => e.session !== "intention").map((e) => ({
+        dayNumber: e.dayNumber,
+        session: e.session,
+        keyTheme: e.keyTheme,
+        valueNamed: e.valueNamed,
+        releasePoint: e.releasePoint,
+        jaeReflection: e.jaeReflection,
+        answers: answers(e).slice(0, 300),
+        followUp: e.userFollowUpResponse ? `${e.jaeFollowUpQuestion ?? ""} → ${e.userFollowUpResponse}`.slice(0, 300) : null,
+        nextStep: e.nextStep,
+      })),
+      todayMorningPrompts: morning?.prompts as { prompt: string; response: string }[] | undefined,
+      todayMorningFollowUp: morning?.userFollowUpResponse
+        ? { question: morning.jaeFollowUpQuestion ?? "", answer: morning.userFollowUpResponse, jaiReply: morning.jaeFollowUpReply }
+        : null,
+      yesterdayStep: session === "morning"
+        ? previous.find((e) => e.dayNumber === dayNumber - 1 && e.session === "evening")?.nextStep ?? null
+        : null,
+      lockedStep: session === "grounding_statement" ? latestStep : null,
+    };
+  }
+
+  // A journal entry whose safety response is still waiting on the user's
+  // reply (or on Jai's answer to it) holds the journal in place.
+  function awaitingSafetyReply(e: { safetyTier?: string | null; safetyThread?: unknown }): boolean {
+    if (!e.safetyTier) return false;
+    const thread = (Array.isArray(e.safetyThread) ? e.safetyThread : []) as SafetyThreadMessage[];
+    const lastUser = thread.map((m) => m.from).lastIndexOf("user");
+    return lastUser === -1 || !thread.slice(lastUser + 1).some((m) => m.from === "jae");
+  }
+
+  async function journalTimeZone(userId: string, sent: unknown): Promise<string> {
+    if (isValidTimeZone(sent)) return sent;
+    const user = await storage.getUser(userId);
+    const stored = (user as any)?.userTimezone;
+    return isValidTimeZone(stored) ? stored : "UTC";
+  }
+
   app.get("/api/users/:userId/grounding-journal", async (req, res) => {
     const entries = await storage.getGroundingJournalEntries(req.params.userId);
     const user = await storage.getUser(req.params.userId);
-    return res.json({ entries, completed: user?.groundingJournalCompleted ?? false });
+    const gate = computeJournalGate(entries, new Date(), await journalTimeZone(req.params.userId, req.query.tz));
+    // While an evening is waiting, offer the times the user can commit to.
+    const waitingMorning = gate.locked?.session === "evening" && gate.unlocksAt
+      ? entries.find((e) => e.dayNumber === gate.locked!.day && e.session === "morning")
+      : undefined;
+    return res.json({
+      entries,
+      completed: user?.groundingJournalCompleted ?? false,
+      lockedSession: gate.locked,
+      unlocksAt: gate.unlocksAt,
+      reflectionChoices: waitingMorning ? reflectionChoices(new Date(gate.unlocksAt!)).map((d) => d.toISOString()) : [],
+      reflectionPlannedAt: waitingMorning?.reflectionPlannedAt ?? null,
+      canSkipWait: isPacingTester(user?.email, process.env.JOURNAL_PACING_SKIP_EMAILS),
+    });
   });
 
+  // One submission per journal session at a time: a double tap waits for
+  // the first, then gets the saved entry back (one entry, one Memory card).
+  const journalLocks = new Map<string, Promise<void>>();
+  app.post("/api/users/:userId/grounding-journal/entry", async (req, res, next) => {
+    const key = `${req.params.userId}:${req.body?.dayNumber}:${req.body?.session}`;
+    while (journalLocks.has(key)) await journalLocks.get(key);
+    let done!: () => void;
+    const lock = new Promise<void>((r) => { done = r; });
+    journalLocks.set(key, lock);
+    const release = () => { if (journalLocks.get(key) === lock) { journalLocks.delete(key); done(); } };
+    res.on("finish", release);
+    res.on("close", release);
+    next();
+  });
   app.post("/api/users/:userId/grounding-journal/entry", async (req, res) => {
     try {
       const userId = req.params.userId;
-      const { dayNumber, session, prompts } = req.body as {
+      const { dayNumber, session, prompts, localDate, userTimezone } = req.body as {
         dayNumber: 1 | 2 | 3;
         session: "intention" | "morning" | "evening" | "grounding_statement";
         prompts: { prompt: string; response: string }[];
+        localDate?: string;
+        userTimezone?: string;
       };
+
+      const existingEntries = await storage.getGroundingJournalEntries(userId);
+      const gate = computeJournalGate(existingEntries, new Date(), await journalTimeZone(userId, userTimezone));
+      const gateUser = await storage.getUser(userId);
+      if (isEntryBlocked(gate, dayNumber, session) && !isPacingTester(gateUser?.email, process.env.JOURNAL_PACING_SKIP_EMAILS)) {
+        return res.status(403).json({
+          message: "This session isn't open yet.",
+          code: "SESSION_LOCKED",
+          lockedSession: gate.locked,
+          unlocksAt: gate.unlocksAt,
+        });
+      }
 
       const user = await storage.getUser(userId);
       if (!user) return res.status(404).json({ message: "User not found" });
+
+      const pendingSafety = existingEntries.find(awaitingSafetyReply);
+      if (pendingSafety) {
+        return res.status(409).json({
+          message: "Jai is waiting to hear back from you first.",
+          code: "SAFETY_REPLY_PENDING",
+          entryId: pendingSafety.id,
+        });
+      }
+
+      // ─── Trust & Safety Agent (Agent 01) — screens journal responses too ───
+      // Persists what the user wrote either way (it's real journal content and
+      // matters for the audit trail) but replaces Jai's reflection with the
+      // safe response and skips the reflection AI call. The prompts and their
+      // goal ride along as context so "too frustrated" can be read against
+      // what they were asked.
+      const journalText = (prompts || []).map((p) => p.response).filter(Boolean).join("\n");
+      const goalForSafety = (await journalAssessmentContext(userId, existingEntries)).intention;
+      const journalSafety = journalText
+        ? await evaluateMessage(userId, journalText, [
+            ...(goalForSafety ? [{ sender: "user", text: `(My goal for these 3 days: ${goalForSafety})` }] : []),
+            ...(prompts || []).map((p) => ({ sender: "jae", text: `Journal prompt: ${p.prompt}` })),
+          ], "grounding_journal")
+        : null;
+      const safetyReflection: string | null = journalSafety?.triggered ? journalSafety.responseText : null;
+      const safetyFields = journalSafety?.triggered
+        ? {
+            safetyTier: journalSafety.tier,
+            safetyEventId: journalSafety.eventId,
+            safetyThread: [{ from: "jae", text: journalSafety.responseText! }] as SafetyThreadMessage[],
+          }
+        : { safetyTier: null, safetyEventId: null, safetyThread: [] as SafetyThreadMessage[] };
+      const safetyPayload = journalSafety?.triggered
+        ? { safetyTriggered: true, safetyTier: journalSafety.tier, safetyThread: safetyFields.safetyThread }
+        : {};
 
       const dayThemes: Record<number, "RESET" | "REFOCUS" | "REBUILD"> = { 1: "RESET", 2: "REFOCUS", 3: "REBUILD" };
       const previousEntries = await storage.getGroundingJournalEntries(userId);
@@ -3169,15 +3756,21 @@ export async function registerRoutes(
         if (existing) return res.json({ entry: existing, jae: { reflection: "", followUpQuestion: null } });
         const entry = await storage.createGroundingJournalEntry({
           userId, dayNumber, session, prompts,
-          jaeReflection: null, jaeFollowUpQuestion: null, userFollowUpResponse: null,
+          jaeReflection: safetyReflection, jaeFollowUpQuestion: null, userFollowUpResponse: null,
           keyTheme: null, releasePoint: null, valueNamed: null, possibleFirstSeed: null,
-          isComplete: true,
+          isComplete: true, reflectionPlannedAt: null, focusSummary: null, jaeFollowUpReply: null,
+          ...safetyFields, nextStep: null,
         });
-        return res.json({ entry, jae: { reflection: "", followUpQuestion: null } });
+        return res.json({
+          entry,
+          jae: { reflection: safetyReflection ?? "", followUpQuestion: null, ...safetyPayload },
+          ...safetyPayload,
+        });
       }
 
       // Prevent duplicate sessions — return existing entry if already submitted
-      const duplicate = previousEntries.find((e) => e.dayNumber === dayNumber && e.session === session);
+      // (skipped on a safety trigger so it always gets a fresh flag + response)
+      const duplicate = safetyReflection ? undefined : previousEntries.find((e) => e.dayNumber === dayNumber && e.session === session);
       if (duplicate) {
         return res.json({
           entry: duplicate,
@@ -3188,27 +3781,34 @@ export async function registerRoutes(
             valueNamed: duplicate.valueNamed ?? null,
             releasePoint: duplicate.releasePoint ?? null,
             possibleFirstSeed: duplicate.possibleFirstSeed ?? null,
+            nextStep: duplicate.nextStep ?? "",
           },
         });
       }
 
-      const prevSummary = previousEntries.map((e) => ({
-        dayNumber: e.dayNumber,
-        session: e.session,
-        keyTheme: e.keyTheme,
-        valueNamed: e.valueNamed,
-        releasePoint: e.releasePoint,
-        jaeReflection: e.jaeReflection,
-      }));
+      const todayMorningEntry =
+        session === "evening"
+          ? previousEntries.find((e) => e.dayNumber === dayNumber && e.session === "morning")
+          : undefined;
 
-      const jaeResponse = await generateJournalReflection({
-        userName: user.name || "friend",
-        dayNumber,
-        dayTheme: dayThemes[dayNumber],
-        session,
-        prompts,
-        previousEntries: prevSummary,
-      });
+      const journalJaiContext = await journalAssessmentContext(userId, previousEntries);
+
+      const jaeResponse = safetyReflection
+        ? { reflection: safetyReflection, followUpQuestion: "", keyTheme: "", releasePoint: "", valueNamed: "", possibleFirstSeed: "", nextStep: "" }
+        : await generateJournalReflection({
+            userName: user.name || "friend",
+            dayNumber,
+            dayTheme: dayThemes[dayNumber],
+            session,
+            prompts,
+            ...journalReflectionContext(previousEntries, dayNumber, session),
+            ...journalJaiContext,
+          });
+
+      // Thin answers: nothing to tag (see allThin).
+      if (!safetyReflection && allThin(prompts)) {
+        Object.assign(jaeResponse, { keyTheme: "", valueNamed: "", releasePoint: "" });
+      }
 
       const entry = await storage.createGroundingJournalEntry({
         userId,
@@ -3218,31 +3818,280 @@ export async function registerRoutes(
         jaeReflection: jaeResponse.reflection,
         jaeFollowUpQuestion: jaeResponse.followUpQuestion,
         userFollowUpResponse: null,
-        keyTheme: jaeResponse.keyTheme,
-        releasePoint: jaeResponse.releasePoint,
-        valueNamed: jaeResponse.valueNamed,
-        possibleFirstSeed: jaeResponse.possibleFirstSeed,
+        keyTheme: jaeResponse.keyTheme || null,
+        releasePoint: jaeResponse.releasePoint || null,
+        valueNamed: jaeResponse.valueNamed || null,
+        possibleFirstSeed: jaeResponse.possibleFirstSeed || null,
         isComplete: true,
+        reflectionPlannedAt: null,
+        focusSummary: session === "morning" && !safetyReflection ? ((jaeResponse as any).focusSummary || null) : null,
+        jaeFollowUpReply: null,
+        ...safetyFields,
+        nextStep: session === "evening" && jaeResponse.nextStep ? jaeResponse.nextStep : null,
       });
 
-      return res.json({ entry, jae: jaeResponse });
+      // Anger at Jai or the app: kept as app feedback, apart from goal data.
+      const appFeedback = (jaeResponse as any).appFeedback || (safetyReflection ? "" : angerAtJaiFrom(prompts));
+      if (appFeedback) {
+        await storage.createSupportInquiry({ userId, text: `[Journal Day ${dayNumber} ${session}] ${appFeedback}`.slice(0, 500), outcome: "app_feedback" }).catch(() => {});
+      }
+
+      // Mirror to the entries table so Calendar/Memory Bank shows journal
+      // activity — the journal has its own table, but Calendar only reads
+      // from `entries`. Skipped on a safety trigger: there's no real theme to
+      // summarize, and this keeps the crisis disclosure out of Calendar/Memory
+      // Bank's normal-activity surface.
+      if (!safetyReflection) {
+        await mirrorJournalToCalendar(userId, dayNumber, session, jaeResponse.keyTheme, localDate, session === "evening" ? jaeResponse.nextStep : null);
+      }
+
+      // Kept the reflection time they chose this morning → bonus water. A
+      // "happy" entry is how water is counted everywhere else (1 unit each).
+      let commitmentKept: { plannedAt: string; arrivedAt: string } | null = null;
+      if (!safetyReflection && session === "evening" && todayMorningEntry?.reflectionPlannedAt
+          && isCommitmentKept(todayMorningEntry.reflectionPlannedAt, new Date())) {
+        commitmentKept = { plannedAt: new Date(todayMorningEntry.reflectionPlannedAt).toISOString(), arrivedAt: new Date().toISOString() };
+        try {
+          await storage.createEntry({
+            userId,
+            goalId: null,
+            date: localDate || todayStr(),
+            summary: `Kept your word: reflected at the time you chose (Day ${dayNumber})`,
+            mood: "happy",
+            waterUnits: 1,
+          });
+        } catch (bonusErr) {
+          console.error("[JOURNAL] commitment_bonus_error:", (bonusErr as Error).message);
+        }
+      }
+
+      return res.json({
+        entry,
+        jae: { ...jaeResponse, ...safetyPayload },
+        ...(commitmentKept ? { commitmentKept } : {}),
+        ...safetyPayload,
+      });
     } catch (err: any) {
       console.error("[JOURNAL] entry error:", err);
       return res.status(500).json({ message: "Journal entry error" });
     }
   });
 
+  // Their Grounding Statement in one line (Jai's draft, as is or edited),
+  // kept on the statement entry; the recap shows it instead of the answers.
+  app.patch("/api/users/:userId/grounding-journal/statement", async (req, res) => {
+    try {
+      const userId = req.params.userId;
+      const text = String(req.body?.text ?? "").trim().slice(0, 400);
+      if (!text) return res.status(400).json({ message: "Statement is empty." });
+      const entry = (await storage.getGroundingJournalEntries(userId)).find((e) => e.session === "grounding_statement");
+      if (!entry) return res.status(404).json({ message: "Grounding statement not found." });
+      const prompts = ((entry.prompts as { prompt: string; response: string }[]) ?? []).filter((p) => p.prompt !== STATEMENT_PROMPT);
+      await storage.updateGroundingJournalEntry(entry.id, { prompts: [...prompts, { prompt: STATEMENT_PROMPT, response: text }] } as any);
+      return res.json({ statement: text });
+    } catch (err) {
+      console.error("[JOURNAL] statement_error:", err);
+      return res.status(500).json({ message: "Could not save your statement." });
+    }
+  });
+
+  // The user picked a different small step (one of Jai's options, or their
+  // own words). Updates the evening entry and its Memory line.
+  app.patch("/api/users/:userId/grounding-journal/next-step", async (req, res) => {
+    try {
+      const userId = req.params.userId;
+      const { entryId, nextStep } = req.body as { entryId: string; nextStep: string };
+      const step = String(nextStep ?? "").trim().slice(0, 300);
+      if (!step) return res.status(400).json({ message: "Step is empty." });
+      const entries = await storage.getGroundingJournalEntries(userId);
+      const entry = entries.find((e) => e.id === entryId && e.session === "evening");
+      if (!entry) return res.status(404).json({ message: "Evening entry not found." });
+      await storage.updateGroundingJournalEntry(entry.id, { nextStep: step } as any);
+      const prefix = `Grounding Journal — Day ${entry.dayNumber} Evening`;
+      const memory = (await storage.getEntries(userId)).find((m) => m.summary.startsWith(prefix) && m.summary.includes(" · Your small step: "));
+      if (memory) await storage.updateEntry(memory.id, { summary: `${memory.summary.split(" · Your small step: ")[0]} · Your small step: ${step}` });
+      return res.json({ nextStep: step });
+    } catch (err) {
+      console.error("[JOURNAL] next_step_error:", err);
+      return res.status(500).json({ message: "Could not save your step." });
+    }
+  });
+
+  // Save when the user will come back to reflect tonight. Must be one of the
+  // offered choices for that day's evening, and the evening not yet done.
+  app.patch("/api/users/:userId/grounding-journal/reflection-plan", async (req, res) => {
+    try {
+      const userId = req.params.userId;
+      const { dayNumber, plannedAt, userTimezone } = req.body as { dayNumber: number; plannedAt: string; userTimezone?: string };
+      const entries = await storage.getGroundingJournalEntries(userId);
+      const morning = entries.find((e) => e.dayNumber === dayNumber && e.session === "morning");
+      if (!morning?.createdAt) return res.status(400).json({ message: "Morning focus not saved yet." });
+      if (entries.some((e) => e.dayNumber === dayNumber && e.session === "evening")) {
+        return res.status(409).json({ message: "Evening reflection already done." });
+      }
+      const opensAt = eveningOpensAt(new Date(morning.createdAt), await journalTimeZone(userId, userTimezone));
+      const choice = reflectionChoices(opensAt).find((d) => d.toISOString() === new Date(plannedAt).toISOString());
+      if (!choice) return res.status(400).json({ message: "Pick one of the offered times." });
+      const updated = await storage.updateGroundingJournalEntry(morning.id, { reflectionPlannedAt: choice } as any);
+      return res.json({ reflectionPlannedAt: updated?.reflectionPlannedAt ?? choice });
+    } catch (err) {
+      console.error("[JOURNAL] reflection_plan_error:", err);
+      return res.status(500).json({ message: "Could not save your time." });
+    }
+  });
+
+  // The user's reply after a safety response. Jai always answers; once he
+  // has, the journal can move on. If they clearly say there's no risk, the
+  // session's normal reflection follows so the day isn't lost.
+  app.post("/api/users/:userId/grounding-journal/safety-reply", async (req, res) => {
+    try {
+      const { userId } = req.params;
+      const { entryId, reply, localDate } = req.body as { entryId: string; reply: string; localDate?: string };
+      const text = (reply ?? "").trim();
+      if (!text) return res.status(400).json({ message: "Write a reply first." });
+      const entries = await storage.getGroundingJournalEntries(userId);
+      const entry = entries.find((e) => e.id === entryId);
+      if (!entry) return res.status(403).json({ message: "Forbidden" });
+      if (!entry.safetyTier) return res.status(400).json({ message: "No safety check on this entry." });
+
+      const thread = (Array.isArray(entry.safetyThread) ? entry.safetyThread : []) as SafetyThreadMessage[];
+      const prompts = (entry.prompts as { prompt: string; response: string }[]) ?? [];
+      const context = await journalAssessmentContext(userId, entries);
+      const { outcome, responseText } = await evaluateSafetyReply(userId, {
+        eventId: entry.safetyEventId,
+        tier: entry.safetyTier as SafetyTier,
+        thread,
+        triggerText: prompts.map((p) => p.response).filter(Boolean).join("\n"),
+        reply: text,
+        goal: context.intention,
+        surface: "grounding_journal",
+      });
+      const newThread: SafetyThreadMessage[] = [...thread, { from: "user", text }, { from: "jae", text: responseText }];
+      let updates: Record<string, unknown> = { safetyThread: newThread };
+      let jae: Record<string, unknown> | null = null;
+
+      // Clarified, and the reflection hasn't been written yet → write it now.
+      const reflectionPending = entry.session !== "intention" && thread.length > 0 && entry.jaeReflection === thread[0].text;
+      if (outcome === "clarified_no_risk" && reflectionPending) {
+        const user = await storage.getUser(userId);
+        const previous = entries.filter((e) => e.id !== entry.id && e.createdAt && entry.createdAt && new Date(e.createdAt) < new Date(entry.createdAt));
+        const session = entry.session as "morning" | "evening" | "grounding_statement";
+        const dayNumber = entry.dayNumber as 1 | 2 | 3;
+        const r = await generateJournalReflection({
+          userName: user?.name || "friend",
+          dayNumber,
+          dayTheme: ({ 1: "RESET", 2: "REFOCUS", 3: "REBUILD" } as const)[dayNumber],
+          session,
+          prompts,
+          ...journalReflectionContext(previous, dayNumber, session),
+          ...context,
+          safetyClarified: text,
+        });
+        updates = {
+          ...updates,
+          jaeReflection: r.reflection,
+          jaeFollowUpQuestion: r.followUpQuestion,
+          keyTheme: r.keyTheme || null,
+          releasePoint: r.releasePoint || null,
+          valueNamed: r.valueNamed || null,
+          possibleFirstSeed: r.possibleFirstSeed || null,
+          focusSummary: session === "morning" ? (r.focusSummary || null) : null,
+          nextStep: session === "evening" && r.nextStep ? r.nextStep : null,
+        };
+        jae = { ...r };
+        await mirrorJournalToCalendar(userId, dayNumber, session, r.keyTheme, localDate, session === "evening" ? r.nextStep : null);
+      }
+
+      const updated = await storage.updateGroundingJournalEntry(entry.id, updates as any);
+      return res.json({ entry: updated, reply: responseText, outcome, safetyThread: newThread, jae });
+    } catch (err) {
+      console.error("[JOURNAL] safety_reply_error:", err);
+      return res.status(500).json({ message: "Couldn't send that — please try again." });
+    }
+  });
+
   app.patch("/api/users/:userId/grounding-journal/follow-up", async (req, res) => {
     try {
       const { userId } = req.params;
-      const { entryId, followUpResponse } = req.body as { entryId: string; followUpResponse: string };
+      const { entryId, followUpResponse, localDate } = req.body as { entryId: string; followUpResponse: string; localDate?: string };
       // Verify the entry belongs to this user before updating
       const entries = await storage.getGroundingJournalEntries(userId);
       if (!entries.find((e) => e.id === entryId)) {
         return res.status(403).json({ message: "Forbidden" });
       }
-      const updated = await storage.updateGroundingJournalEntry(entryId, { userFollowUpResponse: followUpResponse });
-      return res.json({ entry: updated });
+      const entry = entries.find((e) => e.id === entryId)!;
+      const answer = (followUpResponse ?? "").trim();
+      let reply = "";
+      // Follow-up answers go through the same safety screen as the session.
+      const followUpSafety = answer
+        ? await evaluateMessage(userId, answer, [
+            { sender: "jae", text: entry.jaeReflection ?? "" },
+            { sender: "jae", text: entry.jaeFollowUpQuestion ?? "" },
+          ], "grounding_journal")
+        : null;
+      if (followUpSafety?.triggered) {
+        const safetyThread: SafetyThreadMessage[] = [{ from: "jae", text: followUpSafety.responseText! }];
+        const updated = await storage.updateGroundingJournalEntry(entryId, {
+          userFollowUpResponse: followUpResponse,
+          safetyTier: followUpSafety.tier,
+          safetyEventId: followUpSafety.eventId,
+          safetyThread,
+        } as any);
+        return res.json({ entry: updated, reply: "", safetyTriggered: true, safetyTier: followUpSafety.tier, safetyThread });
+      }
+      // Last night's step, when they said it only partly happened or not yet:
+      // Jai's question was what got in the way, so his reply adapts the step.
+      const stepCheck = ((entry.prompts as { prompt: string; response: string }[]) ?? [])
+        .find((p) => p.prompt.startsWith(STEP_CHECK_PREFIX));
+      const missedStep = stepCheck && !/^yes/i.test(stepCheck.response)
+        ? { step: stepCheck.prompt.slice(STEP_CHECK_PREFIX.length).replace(/\s*Did you get to it\?$/, "").trim(), status: stepCheck.response }
+        : null;
+      // "You got it backwards": fix the noticed line and say what changed.
+      let fixed: Record<string, string> = {};
+      const feeling = answer ? fixFeeling(answer, entry.jaeReflection ?? "") : null;
+      if (feeling) { fixed = { jaeReflection: feeling.reflection }; reply = feeling.reply; }
+      else if (answer && CORRECTS.test(answer) && (entry.keyTheme || entry.valueNamed || entry.releasePoint)) {
+        const f = await fixNoticed(answer, entry).catch(() => null);
+        if (f?.field) { fixed = { [f.field]: f.newValue }; reply = f.reply; }
+      }
+      if (answer && !reply) {
+        const user = await storage.getUser(userId);
+        reply = await generateFollowUpAck({
+          userName: user?.name || "friend",
+          question: entry.jaeFollowUpQuestion ?? "",
+          answer,
+          missedStep,
+          reflection: entry.jaeReflection,
+          ...(await journalAssessmentContext(userId, entries)),
+        });
+      }
+      const updated = await storage.updateGroundingJournalEntry(entryId, {
+        userFollowUpResponse: followUpResponse,
+        ...(reply ? { jaeFollowUpReply: reply } : {}),
+        ...fixed,
+      } as any);
+      // Jai's reply goes to Memory too (once per entry; not the generic
+      // fallback line, which says nothing about them). After a missed step,
+      // their own answer about what got in the way is saved with it.
+      const realReply = reply && reply !== FOLLOW_UP_ACK_FALLBACK ? reply : "";
+      if ((realReply || (missedStep && answer)) && !entry.jaeFollowUpReply) {
+        const label = entry.session === "morning" ? "Morning" : entry.session === "evening" ? "Evening" : "Grounding Statement";
+        const summary = missedStep
+          ? `Grounding Journal — Day ${entry.dayNumber} ${label}, what got in the way of last night's step: ${answer}${realReply ? ` · Jai: ${realReply}` : ""}`
+          : `Grounding Journal — Day ${entry.dayNumber} ${label}, Jai: ${realReply}`;
+        try {
+          await storage.createEntry({
+            userId,
+            goalId: null,
+            date: localDate || todayStr(),
+            summary,
+            mood: "neutral",
+          });
+        } catch (memErr) {
+          console.error("[JOURNAL] follow_up_memory_error:", (memErr as Error).message);
+        }
+      }
+      return res.json({ entry: updated, reply });
     } catch (err) {
       return res.status(500).json({ message: "Follow-up save error" });
     }
@@ -3264,19 +4113,76 @@ export async function registerRoutes(
   const REBUILD_INSTANCE_COUNT = 7;
 
   // GET status — returns all instance rows (creates them on first visit)
+  // 24-hour unlock gate: a "locked" instance becomes "unlocked" once its
+  // predecessor has been "completed" for at least REBUILD_UNLOCK_HOURS.
+  // Checked lazily on every GET so no cron/scheduler is needed.
+  const REBUILD_UNLOCK_HOURS = 24;
+
+  // Paid access gate: everyone pays the one-time Rebuild price once. Users who already finished the
+  // Rebuild before it was paid keep access (grandfathered).
+  function hasRebuildAccess(user: { hasPaidRebuild?: boolean | null; hasCompletedRebuild?: boolean | null }): boolean {
+    return !!(user.hasPaidRebuild || user.hasCompletedRebuild);
+  }
+
+  // Pacing testers (same allowlist the Grounding Journal uses) skip the wait
+  // entirely — a locked instance unlocks the moment its predecessor is
+  // completed, no 24-hour delay. Mirrors isPacingTester's role in the
+  // Journal's own gate (journalPacing.ts / routes.ts canSkipWait).
+  function isRebuildPacingTester(email: string | null | undefined): boolean {
+    return isPacingTester(email, process.env.JOURNAL_PACING_SKIP_EMAILS);
+  }
+
+  async function applyRebuildUnlockGate(
+    userId: string,
+    instances: RebuildInstance[],
+    isTester: boolean
+  ): Promise<{ instances: RebuildInstance[]; locked: { instanceNumber: number } | null; unlocksAt: string | null }> {
+    const byNumber = new Map(instances.map((i) => [i.instanceNumber, i]));
+    const now = Date.now();
+    let locked: { instanceNumber: number } | null = null;
+    let unlocksAt: string | null = null;
+    for (const instance of instances) {
+      if (instance.status !== "locked") continue;
+      const prev = byNumber.get(instance.instanceNumber - 1);
+      if (!prev || prev.status !== "completed" || !prev.completedAt) continue;
+      const opensAt = new Date(new Date(prev.completedAt).getTime() + REBUILD_UNLOCK_HOURS * 60 * 60 * 1000);
+      if (isTester || now >= opensAt.getTime()) {
+        const updated = await storage.updateRebuildInstance(userId, instance.instanceNumber, { status: "unlocked" });
+        if (updated) byNumber.set(instance.instanceNumber, updated);
+      } else if (locked === null) {
+        // First still-waiting instance only — later ones are waiting on this
+        // one, not on their own timer yet, so they get no timestamp.
+        locked = { instanceNumber: instance.instanceNumber };
+        unlocksAt = opensAt.toISOString();
+      }
+    }
+    return {
+      instances: Array.from(byNumber.values()).sort((a, b) => a.instanceNumber - b.instanceNumber),
+      locked,
+      unlocksAt,
+    };
+  }
+
   app.get("/api/users/:userId/rebuild", async (req, res) => {
     try {
       const { userId } = req.params;
       const user = await storage.getUser(userId);
       if (!user) return res.status(404).json({ message: "User not found" });
 
-      const instances = await storage.initRebuildInstances(userId, REBUILD_INSTANCE_COUNT);
+      let instances = await storage.initRebuildInstances(userId, REBUILD_INSTANCE_COUNT);
+      const isTester = isRebuildPacingTester(user.email);
+      const gate = await applyRebuildUnlockGate(userId, instances, isTester);
       await storage.updateUser(userId, { lastRebuildActivityAt: new Date() } as any);
 
       return res.json({
-        instances,
+        instances: gate.instances,
+        hasPaidRebuild: hasRebuildAccess(user),
         hasCompletedRebuild: (user as any).hasCompletedRebuild ?? false,
         lastRebuildActivityAt: (user as any).lastRebuildActivityAt ?? null,
+        unlockHours: REBUILD_UNLOCK_HOURS,
+        locked: gate.locked,
+        unlocksAt: gate.unlocksAt,
+        canSkipWait: isTester,
       });
     } catch (err) {
       return res.status(500).json({ message: "Rebuild status error" });
@@ -3298,6 +4204,21 @@ export async function registerRoutes(
 
       const user = await storage.getUser(userId);
       if (!user) return res.status(404).json({ message: "User not found" });
+      if (!hasRebuildAccess(user)) {
+        return res.status(402).json({ message: "The 7-Day Rebuild requires purchase.", paymentRequired: true });
+      }
+
+      // ─── Trust & Safety Agent (Agent 01) — screens rebuild reflections too ───
+      const rebuildText = (prompts || []).map((p) => p.response).filter(Boolean).join("\n");
+      if (rebuildText) {
+        const rebuildSafety = await evaluateMessage(userId, rebuildText, [], "rebuild");
+        if (rebuildSafety.triggered && rebuildSafety.responseText) {
+          return res.json({
+            jae: { reflection: rebuildSafety.responseText, followUpQuestion: null },
+            safetyTriggered: true,
+          });
+        }
+      }
 
       const instance = await storage.getRebuildInstance(userId, instanceNumber);
       if (!instance || instance.status === "locked") {
@@ -3315,6 +4236,14 @@ export async function registerRoutes(
       allInstances
         .filter((i) => i.instanceNumber < instanceNumber && i.status === "completed")
         .forEach((i) => Object.assign(priorMemory, i.memoryData ?? {}));
+      // Rebuild Day 1 picks up where the Grounding Journal left off.
+      if (instanceNumber === 1) {
+        const journal = await storage.getGroundingJournalEntries(userId);
+        const seed = journal.find((e) => e.session === "grounding_statement")?.possibleFirstSeed;
+        const lastStep = journal.filter((e) => e.session === "evening" && e.nextStep).sort((a, b) => b.dayNumber - a.dayNumber)[0]?.nextStep;
+        if (seed) priorMemory["Grounding Journal first seed"] = seed;
+        if (lastStep) priorMemory["Last small step from the Grounding Journal"] = lastStep;
+      }
 
       const jaeResponse = await generateRebuildReflection({
         userName: user.name || "friend",
@@ -3350,6 +4279,12 @@ export async function registerRoutes(
         day7Stages?: Record<string, any>;
       };
 
+      const user = await storage.getUser(userId);
+      if (!user) return res.status(404).json({ message: "User not found" });
+      if (!hasRebuildAccess(user)) {
+        return res.status(402).json({ message: "The 7-Day Rebuild requires purchase.", paymentRequired: true });
+      }
+
       const instance = await storage.getRebuildInstance(userId, instanceNumber);
       if (!instance) return res.status(404).json({ message: "Instance not found" });
 
@@ -3358,28 +4293,33 @@ export async function registerRoutes(
         const allDone = [0, 1, 2, 3, 4, 5].every((n) => (day7Stages as any)[n] === true);
         if (!allDone) {
           await storage.updateRebuildInstance(userId, instanceNumber, {
-            memoryData: memoryData ?? instance.memoryData,
-            day7Stages,
+            memoryData: mergeRebuildMemory(instanceNumber, instance.memoryData, memoryData),
+            day7Stages: { ...((instance.day7Stages as Record<string, any>) ?? {}), ...day7Stages },
           });
-          return res.json({ completed: false, nextUnlocked: null });
+          return res.json({ completed: false, nextUnlocksAt: null });
         }
       }
 
       await storage.updateRebuildInstance(userId, instanceNumber, {
         status: "completed",
         completedAt: new Date(),
-        memoryData: memoryData ?? instance.memoryData,
+        memoryData: mergeRebuildMemory(instanceNumber, instance.memoryData, memoryData),
         day7Stages: day7Stages ?? instance.day7Stages,
       });
 
-      if (instanceNumber < REBUILD_INSTANCE_COUNT) {
-        await storage.updateRebuildInstance(userId, instanceNumber + 1, { status: "unlocked" });
-      } else {
+      // Next instance stays "locked" until REBUILD_UNLOCK_HOURS has passed —
+      // enforced lazily by applyRebuildUnlockGate() on the next GET /rebuild.
+      if (instanceNumber === REBUILD_INSTANCE_COUNT) {
         // Instance 7 complete = full Rebuild done; set pricing flag
         await storage.updateUser(userId, { hasCompletedRebuild: true } as any);
       }
 
-      return res.json({ completed: true, nextUnlocked: instanceNumber < REBUILD_INSTANCE_COUNT ? instanceNumber + 1 : null });
+      return res.json({
+        completed: true,
+        nextUnlocksAt: instanceNumber < REBUILD_INSTANCE_COUNT
+          ? new Date(Date.now() + REBUILD_UNLOCK_HOURS * 60 * 60 * 1000).toISOString()
+          : null,
+      });
     } catch (err: any) {
       console.error("[REBUILD] complete error:", err?.message);
       return res.status(500).json({ message: "Rebuild completion error" });
@@ -3476,6 +4416,582 @@ export async function registerRoutes(
     } catch (err) {
       console.error("[RESET] reset error:", err);
       return res.status(500).json({ message: "Reset failed" });
+    }
+  });
+
+  // ─── Start over from scratch — HARDAWAYAI test accounts only ───
+  // Lets the founder re-run the whole new-user flow (assessment, journal,
+  // goal setup) on the same login. Only ever touches the signed-in user's
+  // own data (the :userId ownership check above).
+  app.post("/api/users/:userId/start-over", async (req, res) => {
+    try {
+      const userId = String(req.params.userId);
+      const user = await storage.getUser(userId);
+      if (!user) return res.status(404).json({ message: "User not found" });
+      if (!canStartOver(user.email)) return res.status(403).json({ message: "Forbidden" });
+      await storage.startOver(userId);
+      console.log(`[START_OVER] wiped user ${userId.slice(0, 8)}***`);
+      return res.json({ message: "Account reset to brand new" });
+    } catch (err) {
+      console.error("[START_OVER] error:", err);
+      return res.status(500).json({ message: "Start over failed" });
+    }
+  });
+
+  // ─── 7-Day Rebuild access — founder-only grant/revoke ──────────────────────
+  // For comps, testers, and refunds. Body: { granted: boolean } (default true).
+  app.post("/api/admin/users/:userId/rebuild-access", requireAdminKey, async (req, res) => {
+    try {
+      const userId = String(req.params.userId);
+      const granted = req.body?.granted !== false;
+      const user = await storage.updateUser(userId, { hasPaidRebuild: granted } as any);
+      if (!user) return res.status(404).json({ message: "User not found" });
+      console.log(`[ADMIN] Rebuild access ${granted ? "granted" : "revoked"} for user ${userId.slice(0, 8)}***`);
+      return res.json({ userId, hasPaidRebuild: granted });
+    } catch (err) {
+      return res.status(500).json({ message: "Rebuild access update failed" });
+    }
+  });
+
+  // ─── Jai Quality Supervisor (Agent 02) — founder-only admin surface ───────
+  // Flags drift only; never edits Jai's core prompt or any content directly.
+
+  // Safety log: every flag, its tier, and what happened after.
+  app.get("/api/admin/safety-events", requireAdminKey, async (req, res) => {
+    try {
+      const limit = Math.min(Math.max(parseInt(String(req.query.limit ?? "200"), 10) || 200, 1), 1000);
+      const events = await storage.getAllSafetyEvents(limit);
+      const users = new Map<string, { name: string | null; email: string | null }>();
+      for (const id of Array.from(new Set(events.map((e) => e.userId)))) {
+        const u = await storage.getUser(id);
+        users.set(id, { name: u?.name ?? null, email: u?.email ?? null });
+      }
+      return res.json({
+        events: events.map((e) => ({
+          date: e.createdAt,
+          userId: e.userId,
+          userName: users.get(e.userId)?.name ?? null,
+          userEmail: users.get(e.userId)?.email ?? null,
+          surface: e.surface,
+          triggerText: e.triggeringMessage,
+          tier: e.tier ?? "clear",
+          category: e.category,
+          responseType: e.responseType,
+          outcome: e.outcome ?? (e.responseType === "backtrack_followup" ? "backtrack_followup" : "no_reply_yet"),
+          alertSent: e.alertSent,
+        })),
+      });
+    } catch (err) {
+      console.error("[ADMIN] safety_events_error:", err);
+      return res.status(500).json({ message: "Could not load safety events." });
+    }
+  });
+
+  app.get("/api/admin/quality/style-guide", requireAdminKey, async (_req, res) => {
+    try {
+      const guide = await getActiveStyleGuide();
+      return res.json(guide);
+    } catch (err) {
+      console.error("[QUALITY] style-guide fetch error:", err);
+      return res.status(500).json({ message: "Failed to load style guide" });
+    }
+  });
+
+  app.post("/api/admin/quality/style-guide/approve", requireAdminKey, async (req, res) => {
+    try {
+      const { id } = req.body as { id?: string };
+      const target = id ? { id } : await storage.getLatestStyleGuideDraft();
+      if (!target) return res.status(404).json({ message: "No draft style guide to approve" });
+      const approved = await storage.approveStyleGuide(target.id);
+      return res.json({ approved });
+    } catch (err) {
+      console.error("[QUALITY] style-guide approve error:", err);
+      return res.status(500).json({ message: "Failed to approve style guide" });
+    }
+  });
+
+  app.post("/api/admin/quality/check", requireAdminKey, async (req, res) => {
+    try {
+      const { text, source, sourceRef } = req.body as {
+        text?: string;
+        source?: "jai_sample" | "content_repurposing" | "curriculum";
+        sourceRef?: string;
+      };
+      if (!text || !source) return res.status(400).json({ message: "text and source are required" });
+      const result = await checkContent(text, source, sourceRef);
+      return res.json(result);
+    } catch (err) {
+      console.error("[QUALITY] check error:", err);
+      return res.status(500).json({ message: "Quality check failed" });
+    }
+  });
+
+  app.post("/api/admin/quality/sample", requireAdminKey, async (req, res) => {
+    try {
+      const { poolSize, sampleSize } = req.body as { poolSize?: number; sampleSize?: number };
+      const summary = await runRollingSample(poolSize ?? 200, sampleSize ?? 20);
+      return res.json(summary);
+    } catch (err) {
+      console.error("[QUALITY] sample run error:", err);
+      return res.status(500).json({ message: "Sample run failed" });
+    }
+  });
+
+  app.get("/api/admin/quality/flags", requireAdminKey, async (req, res) => {
+    try {
+      const parsedLimit = req.query.limit ? parseInt(String(req.query.limit)) : NaN;
+      const limit = Number.isFinite(parsedLimit) ? parsedLimit : undefined;
+      const flags = await storage.getOpenQualityFlags(limit);
+      return res.json({ flags });
+    } catch (err) {
+      console.error("[QUALITY] flags fetch error:", err);
+      return res.status(500).json({ message: "Failed to load flags" });
+    }
+  });
+
+  // ─── Support & Onboarding Agent (Agent 03) — founder-only admin surface ──
+  app.get("/api/admin/support/weekly-report", requireAdminKey, async (req, res) => {
+    try {
+      const windowDays = req.query.days ? parseInt(String(req.query.days)) : NaN;
+      const report = await generateWeeklyStuckReport(Number.isFinite(windowDays) ? windowDays : undefined);
+      return res.json(report);
+    } catch (err) {
+      console.error("[SUPPORT] weekly-report error:", err);
+      return res.status(500).json({ message: "Failed to generate weekly report" });
+    }
+  });
+
+  // ─── Billing & Subscription Agent (Agent 04) — founder-only admin surface ─
+  // Flags/reports only — no refund, discount, price change, or manual
+  // subscription override lives anywhere in this agent.
+  app.post("/api/admin/billing/reconcile", requireAdminKey, async (_req, res) => {
+    try {
+      const result = await runReconciliation();
+      return res.json(result);
+    } catch (err) {
+      console.error("[BILLING] reconcile error:", err);
+      return res.status(500).json({ message: "Reconciliation failed" });
+    }
+  });
+
+  app.get("/api/admin/billing/report", requireAdminKey, async (req, res) => {
+    try {
+      const parsedDays = req.query.days ? parseInt(String(req.query.days)) : NaN;
+      const windowDays = Number.isFinite(parsedDays) ? parsedDays : undefined;
+      const report = await generateBillingReport(windowDays);
+      return res.json(report);
+    } catch (err) {
+      console.error("[BILLING] report error:", err);
+      return res.status(500).json({ message: "Failed to generate billing report" });
+    }
+  });
+
+  // ─── Content Repurposing Agent (Agent 05) — founder-only admin surface ───
+  // Every draft is queued only — zero autopublish, no exceptions.
+  app.post("/api/admin/content/generate", requireAdminKey, async (req, res) => {
+    try {
+      const { sourceExcerpt, sourceType } = req.body as {
+        sourceExcerpt?: string;
+        sourceType?: "video_transcript" | "rebuild_script";
+      };
+      if (!sourceExcerpt || !sourceType) {
+        return res.status(400).json({ message: "sourceExcerpt and sourceType are required" });
+      }
+      const draft = await createContentDraft(sourceExcerpt, sourceType);
+      return res.json({ draft });
+    } catch (err) {
+      console.error("[CONTENT] generate error:", err);
+      return res.status(500).json({ message: "Content generation failed" });
+    }
+  });
+
+  app.get("/api/admin/content/drafts", requireAdminKey, async (req, res) => {
+    try {
+      const status = typeof req.query.status === "string" ? req.query.status : undefined;
+      const drafts = await listContentDrafts(status);
+      return res.json({ drafts });
+    } catch (err) {
+      console.error("[CONTENT] list drafts error:", err);
+      return res.status(500).json({ message: "Failed to load drafts" });
+    }
+  });
+
+  app.post("/api/admin/content/drafts/:id/review", requireAdminKey, async (req, res) => {
+    try {
+      const { decision, note } = req.body as { decision?: "approved" | "rejected"; note?: string };
+      if (decision !== "approved" && decision !== "rejected") {
+        return res.status(400).json({ message: "decision must be 'approved' or 'rejected'" });
+      }
+      const draft = await reviewContentDraft(String(req.params.id), decision, note);
+      if (!draft) return res.status(404).json({ message: "Draft not found" });
+      return res.json({ draft });
+    } catch (err: any) {
+      console.error("[CONTENT] review error:", err);
+      return res.status(400).json({ message: err?.message || "Review failed" });
+    }
+  });
+
+  app.get("/api/admin/content/calendar", requireAdminKey, async (_req, res) => {
+    try {
+      const entries = await listCalendarEntries();
+      return res.json({ entries });
+    } catch (err) {
+      console.error("[CONTENT] calendar list error:", err);
+      return res.status(500).json({ message: "Failed to load calendar" });
+    }
+  });
+
+  app.post("/api/admin/content/calendar", requireAdminKey, async (req, res) => {
+    try {
+      const { title, notes, plannedDate, contentDraftId } = req.body as {
+        title?: string; notes?: string; plannedDate?: string; contentDraftId?: string;
+      };
+      if (!title) return res.status(400).json({ message: "title is required" });
+      const entry = await addCalendarEntry(title, notes ?? "", plannedDate, contentDraftId);
+      return res.json({ entry });
+    } catch (err) {
+      console.error("[CONTENT] calendar create error:", err);
+      return res.status(500).json({ message: "Failed to create calendar entry" });
+    }
+  });
+
+  app.patch("/api/admin/content/calendar/:id", requireAdminKey, async (req, res) => {
+    try {
+      const { status } = req.body as { status?: "idea" | "drafted" | "approved" };
+      if (!status) return res.status(400).json({ message: "status is required" });
+      const entry = await updateCalendarEntryStatus(String(req.params.id), status);
+      if (!entry) return res.status(404).json({ message: "Calendar entry not found" });
+      return res.json({ entry });
+    } catch (err) {
+      console.error("[CONTENT] calendar update error:", err);
+      return res.status(500).json({ message: "Failed to update calendar entry" });
+    }
+  });
+
+  // ─── Retention & Engagement Agent (Agent 06) — founder-only admin surface ─
+  app.get("/api/admin/retention/segments", requireAdminKey, async (_req, res) => {
+    try {
+      const segments = await getSegmentSnapshot();
+      return res.json({ segments });
+    } catch (err) {
+      console.error("[RETENTION] segments error:", err);
+      return res.status(500).json({ message: "Failed to compute segments" });
+    }
+  });
+
+  app.get("/api/admin/retention/lift-report", requireAdminKey, async (req, res) => {
+    try {
+      const parsedDays = req.query.days ? parseInt(String(req.query.days)) : NaN;
+      const windowDays = Number.isFinite(parsedDays) ? parsedDays : undefined;
+      const report = await generateEngagementLiftReport(windowDays);
+      return res.json(report);
+    } catch (err) {
+      console.error("[RETENTION] lift-report error:", err);
+      return res.status(500).json({ message: "Failed to generate lift report" });
+    }
+  });
+
+  // ─── Analytics & Reporting Agent (Agent 07) — founder-only, read-only ─────
+  app.get("/api/admin/analytics/funnel", requireAdminKey, async (_req, res) => {
+    try {
+      return res.json(await computeFunnelSnapshot());
+    } catch (err) {
+      console.error("[ANALYTICS] funnel error:", err);
+      return res.status(500).json({ message: "Failed to compute funnel snapshot" });
+    }
+  });
+
+  app.get("/api/admin/analytics/cohorts", requireAdminKey, async (req, res) => {
+    try {
+      const parsedMonths = req.query.months ? parseInt(String(req.query.months)) : NaN;
+      const monthsBack = Number.isFinite(parsedMonths) ? parsedMonths : undefined;
+      const cohorts = await computeCohortRetention(monthsBack);
+      return res.json({ cohorts });
+    } catch (err) {
+      console.error("[ANALYTICS] cohorts error:", err);
+      return res.status(500).json({ message: "Failed to compute cohort retention" });
+    }
+  });
+
+  app.post("/api/admin/analytics/check-anomalies", requireAdminKey, async (_req, res) => {
+    try {
+      const results = await runAnomalyCheck();
+      return res.json({ results });
+    } catch (err) {
+      console.error("[ANALYTICS] anomaly check error:", err);
+      return res.status(500).json({ message: "Anomaly check failed" });
+    }
+  });
+
+  app.get("/api/admin/analytics/weekly-digest", requireAdminKey, async (_req, res) => {
+    try {
+      const digest = await generateWeeklyDigest();
+      return res.json(digest);
+    } catch (err) {
+      console.error("[ANALYTICS] weekly-digest error:", err);
+      return res.status(500).json({ message: "Failed to generate weekly digest" });
+    }
+  });
+
+  // ─── Curriculum Production Agent (Agent 08) — founder-only admin surface ─
+  // Nothing finalizes on its own; every module is still recorded on camera
+  // by the founder.
+  app.post("/api/admin/curriculum/draft", requireAdminKey, async (req, res) => {
+    try {
+      const { forDay, heartbeatFocus, brief } = req.body as { forDay?: number; heartbeatFocus?: string; brief?: string };
+      if (!forDay || !heartbeatFocus) {
+        return res.status(400).json({ message: "forDay and heartbeatFocus are required" });
+      }
+      const draft = await draftCurriculumModule(forDay, heartbeatFocus, brief ?? "");
+      return res.json({ draft });
+    } catch (err) {
+      console.error("[CURRICULUM] draft error:", err);
+      return res.status(500).json({ message: "Curriculum draft generation failed" });
+    }
+  });
+
+  app.get("/api/admin/curriculum/drafts", requireAdminKey, async (req, res) => {
+    try {
+      const status = typeof req.query.status === "string" ? req.query.status : undefined;
+      const drafts = await listCurriculumDrafts(status);
+      return res.json({ drafts });
+    } catch (err) {
+      console.error("[CURRICULUM] list drafts error:", err);
+      return res.status(500).json({ message: "Failed to load drafts" });
+    }
+  });
+
+  app.post("/api/admin/curriculum/drafts/:id/review", requireAdminKey, async (req, res) => {
+    try {
+      const { decision, note } = req.body as { decision?: "approved" | "rejected"; note?: string };
+      if (decision !== "approved" && decision !== "rejected") {
+        return res.status(400).json({ message: "decision must be 'approved' or 'rejected'" });
+      }
+      const draft = await reviewCurriculumDraft(String(req.params.id), decision, note);
+      if (!draft) return res.status(404).json({ message: "Draft not found" });
+      return res.json({ draft });
+    } catch (err: any) {
+      console.error("[CURRICULUM] review error:", err);
+      return res.status(400).json({ message: err?.message || "Review failed" });
+    }
+  });
+
+  // ─── Funnel Optimization Agent (Agent 09) — founder-only admin surface ───
+  // No test records traffic until approved by ID — enforced in
+  // funnelOptimizationAgent.ts, not just here.
+  app.post("/api/admin/funnel/tests", requireAdminKey, async (req, res) => {
+    try {
+      const { name, page, variants } = req.body as {
+        name?: string; page?: "assessment" | "journal" | "subscription";
+        variants?: { name: string; copy: string }[];
+      };
+      if (!name || !page || !Array.isArray(variants)) {
+        return res.status(400).json({ message: "name, page, and variants are required" });
+      }
+      const result = await proposeTest(name, page, variants);
+      return res.json(result);
+    } catch (err: any) {
+      console.error("[FUNNEL] propose test error:", err);
+      return res.status(400).json({ message: err?.message || "Failed to propose test" });
+    }
+  });
+
+  app.get("/api/admin/funnel/tests", requireAdminKey, async (_req, res) => {
+    try {
+      const tests = await listTests();
+      return res.json({ tests });
+    } catch (err) {
+      console.error("[FUNNEL] list tests error:", err);
+      return res.status(500).json({ message: "Failed to load tests" });
+    }
+  });
+
+  app.get("/api/admin/funnel/tests/:id", requireAdminKey, async (req, res) => {
+    try {
+      const result = await getTestWithVariants(String(req.params.id));
+      if (!result.test) return res.status(404).json({ message: "Test not found" });
+      return res.json(result);
+    } catch (err) {
+      console.error("[FUNNEL] get test error:", err);
+      return res.status(500).json({ message: "Failed to load test" });
+    }
+  });
+
+  app.post("/api/admin/funnel/tests/:id/approve", requireAdminKey, async (req, res) => {
+    try {
+      const test = await approveTest(String(req.params.id));
+      if (!test) return res.status(404).json({ message: "Test not found" });
+      return res.json({ test });
+    } catch (err: any) {
+      console.error("[FUNNEL] approve error:", err);
+      return res.status(400).json({ message: err?.message || "Approval failed" });
+    }
+  });
+
+  app.post("/api/admin/funnel/tests/:id/impression", requireAdminKey, async (req, res) => {
+    try {
+      const { variantId } = req.body as { variantId?: string };
+      if (!variantId) return res.status(400).json({ message: "variantId is required" });
+      await recordImpression(String(req.params.id), variantId);
+      return res.json({ ok: true });
+    } catch (err: any) {
+      console.error("[FUNNEL] impression error:", err);
+      return res.status(400).json({ message: err?.message || "Failed to record impression" });
+    }
+  });
+
+  app.post("/api/admin/funnel/tests/:id/conversion", requireAdminKey, async (req, res) => {
+    try {
+      const { variantId } = req.body as { variantId?: string };
+      if (!variantId) return res.status(400).json({ message: "variantId is required" });
+      await recordConversion(String(req.params.id), variantId);
+      return res.json({ ok: true });
+    } catch (err: any) {
+      console.error("[FUNNEL] conversion error:", err);
+      return res.status(400).json({ message: err?.message || "Failed to record conversion" });
+    }
+  });
+
+  app.get("/api/admin/funnel/tests/:id/significance", requireAdminKey, async (req, res) => {
+    try {
+      const result = await checkSignificance(String(req.params.id));
+      return res.json(result);
+    } catch (err) {
+      console.error("[FUNNEL] significance error:", err);
+      return res.status(500).json({ message: "Failed to check significance" });
+    }
+  });
+
+  app.post("/api/admin/funnel/tests/:id/conclude", requireAdminKey, async (req, res) => {
+    try {
+      const result = await concludeTest(String(req.params.id));
+      return res.json(result);
+    } catch (err) {
+      console.error("[FUNNEL] conclude error:", err);
+      return res.status(500).json({ message: "Failed to conclude test" });
+    }
+  });
+
+  // ─── Technical & Release Ops Agent (Agent 10) — founder-only admin surface ─
+  // No production deploy authority anywhere here — staging and verification
+  // only, matching how the founder already works.
+  app.post("/api/admin/release/items", requireAdminKey, async (req, res) => {
+    try {
+      const { type, title, description } = req.body as { type?: "bug" | "feature"; title?: string; description?: string };
+      if (!type || !title) return res.status(400).json({ message: "type and title are required" });
+      const item = await logItem(type, title, description ?? "");
+      return res.json({ item });
+    } catch (err) {
+      console.error("[RELEASE_OPS] log item error:", err);
+      return res.status(500).json({ message: "Failed to log item" });
+    }
+  });
+
+  app.get("/api/admin/release/items", requireAdminKey, async (req, res) => {
+    try {
+      const status = typeof req.query.status === "string" ? req.query.status : undefined;
+      const items = await listReleaseItems(status);
+      return res.json({ items });
+    } catch (err) {
+      console.error("[RELEASE_OPS] list items error:", err);
+      return res.status(500).json({ message: "Failed to load items" });
+    }
+  });
+
+  app.post("/api/admin/release/items/:id/stage", requireAdminKey, async (req, res) => {
+    try {
+      const item = await stageItem(String(req.params.id));
+      if (!item) return res.status(404).json({ message: "Item not found" });
+      return res.json({ item });
+    } catch (err: any) {
+      console.error("[RELEASE_OPS] stage error:", err);
+      return res.status(400).json({ message: err?.message || "Failed to stage item" });
+    }
+  });
+
+  app.post("/api/admin/release/items/:id/verify", requireAdminKey, async (req, res) => {
+    try {
+      const { checks } = req.body as { checks?: { name: string; passed: boolean; detail?: string }[] };
+      if (!Array.isArray(checks) || checks.length === 0) {
+        return res.status(400).json({ message: "checks (a non-empty array) is required" });
+      }
+      const item = await verifyItem(String(req.params.id), checks);
+      if (!item) return res.status(404).json({ message: "Item not found" });
+      return res.json({ item });
+    } catch (err: any) {
+      console.error("[RELEASE_OPS] verify error:", err);
+      return res.status(400).json({ message: err?.message || "Failed to verify item" });
+    }
+  });
+
+  app.post("/api/admin/release/items/:id/ship", requireAdminKey, async (req, res) => {
+    try {
+      const { changelogSummary } = req.body as { changelogSummary?: string };
+      if (!changelogSummary) return res.status(400).json({ message: "changelogSummary is required" });
+      const result = await markShipped(String(req.params.id), changelogSummary);
+      return res.json(result);
+    } catch (err: any) {
+      console.error("[RELEASE_OPS] ship error:", err);
+      return res.status(400).json({ message: err?.message || "Failed to mark item shipped" });
+    }
+  });
+
+  app.post("/api/admin/release/items/:id/reject", requireAdminKey, async (req, res) => {
+    try {
+      const { reason } = req.body as { reason?: string };
+      const item = await rejectItem(String(req.params.id), reason ?? "");
+      if (!item) return res.status(404).json({ message: "Item not found" });
+      return res.json({ item });
+    } catch (err) {
+      console.error("[RELEASE_OPS] reject error:", err);
+      return res.status(500).json({ message: "Failed to reject item" });
+    }
+  });
+
+  app.get("/api/admin/release/changelog", requireAdminKey, async (req, res) => {
+    try {
+      const parsedLimit = req.query.limit ? parseInt(String(req.query.limit)) : NaN;
+      const limit = Number.isFinite(parsedLimit) ? parsedLimit : undefined;
+      const entries = await getChangelog(limit);
+      return res.json({ entries });
+    } catch (err) {
+      console.error("[RELEASE_OPS] changelog error:", err);
+      return res.status(500).json({ message: "Failed to load changelog" });
+    }
+  });
+
+  // ─── Mustard Seed Chief of Staff Agent (Agent 11) — founder-only admin surface ─
+  // Routing and prioritization only — grants no agent new authority, and
+  // never resolves a conflict itself.
+  app.get("/api/admin/chief-of-staff/queue", requireAdminKey, async (_req, res) => {
+    try {
+      const queue = await getMasterQueue();
+      return res.json(queue);
+    } catch (err) {
+      console.error("[CHIEF_OF_STAFF] queue error:", err);
+      return res.status(500).json({ message: "Failed to load master queue" });
+    }
+  });
+
+  app.post("/api/admin/chief-of-staff/route", requireAdminKey, async (req, res) => {
+    try {
+      const { description } = req.body as { description?: string };
+      if (!description) return res.status(400).json({ message: "description is required" });
+      const result = await routeIncomingTask(description);
+      return res.json(result);
+    } catch (err) {
+      console.error("[CHIEF_OF_STAFF] route error:", err);
+      return res.status(500).json({ message: "Routing failed" });
+    }
+  });
+
+  app.get("/api/admin/chief-of-staff/conflicts", requireAdminKey, async (_req, res) => {
+    try {
+      const flags = await checkForConflicts();
+      return res.json({ flags });
+    } catch (err) {
+      console.error("[CHIEF_OF_STAFF] conflicts error:", err);
+      return res.status(500).json({ message: "Conflict check failed" });
     }
   });
 

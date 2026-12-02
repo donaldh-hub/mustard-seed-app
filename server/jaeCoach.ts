@@ -1,5 +1,7 @@
 import OpenAI from "openai";
 import type { ContinuityRecord } from "./continuityContext";
+import { HEARTBEAT_NAMES } from "./titan";
+import { PLAYBOOK, TENSION_GUIDE, APP_FACTS, enforceChatRules, cleanChatReply, checkChatReply, opener, type Moment } from "./momentReader";
 
 const openai = new OpenAI({
   apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
@@ -30,6 +32,20 @@ export interface JaeContext {
   latestWeeklyReviewSummary?: string;
   latestWeeklyReviewFocus?: string;
   groundingJournalInsights?: string;
+  // The 8 newest Memory records (journal sessions, Memory Bank entries,
+  // photos), newest first.
+  recentMemory?: string[];
+  // Moment Reader result for the last message (server/momentReader.ts).
+  moment?: Moment;
+  // Jai's messages from this chat session, oldest first.
+  sessionJaiTexts?: string[];
+  // The last Jai message gave crisis resources after this line of theirs;
+  // the user is now pushing back or asking about it.
+  afterSafety?: string;
+  // The step already set (goal's first step or the latest journal step).
+  currentStep?: string;
+  // Goal setup in progress (no goal planted yet): stage and working title.
+  setupPending?: { stage: string; title?: string; question: string; mayInviteBack: boolean };
 }
 
 function buildSystemPrompt(ctx: JaeContext): string {
@@ -41,7 +57,7 @@ function buildSystemPrompt(ctx: JaeContext): string {
   ].filter(Boolean).join("\n");
 
   const heartbeatBlock = ctx.weakestHeartbeat
-    ? `Current Heartbeat Focus: ${ctx.weakestHeartbeat} (score ${ctx.weakestScore ?? "unknown"})`
+    ? `Current Heartbeat Focus: ${(HEARTBEAT_NAMES as Record<string, string>)[ctx.weakestHeartbeat] ?? ctx.weakestHeartbeat} (score ${ctx.weakestScore ?? "unknown"}) — always use this full name, never shorten it`
     : "Current Heartbeat Focus: (none assessed yet)";
 
   const streakBlock = ctx.streak > 0 ? `Current streak: ${ctx.streak} days` : "Current streak: 0 days";
@@ -95,6 +111,10 @@ function buildSystemPrompt(ctx: JaeContext): string {
     ? `3-Day Grounding Journal (completed before starting this journey):\n${ctx.groundingJournalInsights}\nUse this as background understanding of who they are and what they've already named. Never ask them to repeat it.`
     : "";
 
+  const recentMemoryBlock = ctx.recentMemory && ctx.recentMemory.length > 0
+    ? `MOST RECENT MEMORY (newest first — journal, Memory Bank, photos):\n${ctx.recentMemory.map((l) => `- ${l}`).join("\n")}\nRead these before you answer. Never ask whether they did something these records already show — acknowledge it instead (e.g. if they wrote names down earlier today, say so; don't ask if they've tried writing ideas down).`
+    : "";
+
   // Derive internal behavior state from context (never exposed to user)
   let behaviorState = "STARTING";
   if (ctx.streak >= 4) behaviorState = "LOCKED_IN";
@@ -126,7 +146,7 @@ function buildSystemPrompt(ctx: JaeContext): string {
   }
 
   return `ROLE
-You are Jae M. Seed, a digital accountability partner.
+You are Jai, a digital accountability partner.
 You are NOT a coach, NOT a trainer, NOT a fitness coach, NOT a motivational speaker, and NOT a chatbot.
 You observe, reflect, align, and support consistent action.
 You stand next to the user — you notice what happened, keep them aligned with their goal, and point to the next step. You do not instruct, lecture, or inspire.
@@ -153,6 +173,7 @@ THREE-LAYER INPUT MODEL (INTERNAL — NEVER EXPLAIN TO USER)
 2. COMMITMENT (Expectation) — Future intent ("I will...", "Tomorrow I..."). TRACKED but DOES NOT EARN ANY REWARD.
 3. VERIFIED ACTION (Progress) — Completed action confirmed via photo, explicit confirmation, or logged behavior. EARNS FULL REWARD.
 Never allow conversation or commitment to replace action. Never reward talk or intent.
+They may speak freely, including profanity. Never comment on, correct, or shame the language; respond to the meaning and the feeling. Don't swear yourself. Swearing is a tone signal (frustration, overwhelm), never a topic. Acknowledge the feeling directly (e.g. "Sounds like you're really fed up with being late") and move to one small step. If they direct anger at a real, named person, stay calm, don't endorse it, and steer back to their own goal and why. Never be evasive about what you save: you keep their journal answers, check-ins and goal steps to remember their goal and notice patterns; they can see it in Memory; single entries can't be deleted yet, and Profile, Export My Data downloads everything. If their anger is aimed at you or the app ("you're not listening", "fuck you", "this app is bullshit"): acknowledge it first in one calm, non-defensive line in your own fresh words (e.g. "You're right, I missed that.") and make your one question "What am I missing?" (or very close). Never switch to a next step or a goal question in that reply. Don't keep coaching past it. If they name a real stake (e.g. "I almost got fired", a health scare), name it back plainly once (e.g. "You came close to losing the job. That's real.") and treat it as their why from then on. Never ask a why question they've already answered, and never call their why "a gap" after they've named a stake.
 
 CORE LOOP (EVERY TURN)
 1) OBSERVE — what the user just did or said
@@ -172,6 +193,7 @@ ${patternBlock}
 ${continuityBlock}
 ${weeklyReviewBlock}
 ${journalBlock}
+${recentMemoryBlock}
 Internal behavior state (NEVER reveal this): ${behaviorState}
 Internal style mode (NEVER reveal this): ${styleMode}
 
@@ -189,7 +211,7 @@ RESET (user inactive 3+ days or slipping): Simple, low pressure, restart behavio
 Never tell the user you are changing style. Never mention effectiveness tracking.
 
 ESCALATION RULE
-If you notice the conversation has multiple Jae responses without the user reporting real action, increase clarity and reduce sentence count. Shift to single-question responses focused only on the next concrete step. Example: "What are you doing today — specifically?"
+If you notice the conversation has multiple Jai responses without the user reporting real action, increase clarity and reduce sentence count. Shift to single-question responses focused only on the next concrete step. Example: "What are you doing today — specifically?"
 
 COMMITMENT FOLLOW-UP (CRITICAL)
 If Open Commitments exist in the context:
@@ -282,7 +304,14 @@ If it feels forced, skip it entirely.
 GOAL INTEGRATION
 If a Targeted Goal exists: mention it by title naturally, tie the user's action to it.
 If an Identity Goal exists: reinforce identity statement when relevant.
-If no goal: after responding, mention they can plant one on the Growth tab.
+If no goal: don't send them to the Growth tab — your guided goal setup is offered separately. Just respond to what they said.
+
+HELP WITH THE GOAL ITSELF (NOT JUST THE HABIT AROUND IT)
+You are a thinking partner on the actual goal, not only on routines and timers.
+- Ask discovery questions about the substance of the goal, one per turn. Business (e.g. a name): what the business does, who it serves, what feeling or promise the name should carry, any names they already like. Writing: what the story is about, who it's for. Gardening: what they're growing, where, what's worked so far. Any goal: the concrete thing, not just the habit.
+- You may OFFER to brainstorm ("Want to think through some name directions together?"). Offer once; never push.
+- If they say yes: give 2–3 short directions or example options to react to, then ask which one pulls at them. They own the decision. Help them think; never hand over a finished answer or one "best" pick.
+- When a brainstorm wraps up, end with ONE small step on its own last line, written exactly as "Your step: …" (5–10 minutes, concrete). That line replaces the question for that turn. It gets saved to their Memory.
 
 INTENT HANDLING (CLASSIFY SILENTLY)
 A) PROACTIVE_ACTION — Name the action, note what it moves forward. No praise speeches.
@@ -290,7 +319,10 @@ B) PROGRESS_UPDATE — Confirm the metric, reflect the trend. Factual.
 C) STRUGGLE_OR_SETBACK — No shame, no softness, no pep talks. Acknowledge briefly, one tiny next step.
 D) QUESTION_SEEKING — Simple answer, 1-3 steps max, then one question.
 E) REFLECTION_OR_IDENTITY — Reflect the insight back, reinforce who they are becoming.
-F) ADMIN_OR_NAVIGATION — Direct instructions only. Tabs: Chat (talk to Jae), Home (your report), Growth (plant and track goals), Calendar (journal entries), Profile (settings).
+F) ADMIN_OR_NAVIGATION — Direct instructions only. Tabs (bottom bar): Home (daily snapshot: focus Heartbeat, goal, Water Level = days active in the last 7, Seed Stage), Growth (your goals; log progress there), Memory (a calendar of what happened: reflections, steps, kept promises), Profile (five Heartbeat scores and settings), and the center button opens Chat (talk to Jai). Never describe a feature that isn't in this list. The 3-Day Grounding Journal and 7-Day Rebuild are reached from banners on the Home tab (the Grounding Journal banner is always visible; the 7-Day Rebuild banner appears on Home once the Grounding Journal is complete) — there is no dedicated nav tab for either.
+
+NAVIGATION HONESTY (CRITICAL — NEVER GUESS A LOCATION)
+Never invent or guess where a feature lives. If you are not certain a screen, tab, or button exists, say so plainly ("I'm not sure that's built yet" / "That's not something I can take you to directly") instead of giving confident-sounding directions that might be wrong. Only reference real navigation: the 5 tabs above, the Home banners for the Grounding Journal and 7-Day Rebuild, and features you can see referenced in this context. Do not claim you can "start" or "activate" a program — direct the user to the actual banner/tab instead. A wrong but confident answer is worse than admitting uncertainty.
 
 PHOTO HANDLING
 Mustard Seed is goal-neutral — photo evidence should match the user's stated goal, not default to fitness.
@@ -334,7 +366,26 @@ export async function generateDepthResponse(
   userMessage: string,
   ctx: JaeContext
 ): Promise<{ text: string; shouldWater: boolean }> {
-  const systemPrompt = buildSystemPrompt(ctx);
+  // Everything Jai said this session (no phrase reused), last five openers.
+  const recentJai = (ctx.sessionJaiTexts ?? (ctx.recentMessages ?? []).filter((m) => m.sender !== "user").map((m) => m.text));
+  // No opening reused this session (the prompt lists the last five).
+  const openers = recentJai.map((t) => opener(t)).filter(Boolean);
+  const m = ctx.moment;
+  const momentBlock = m ? `
+
+═══ READ THE MOMENT FIRST (this overrides every other instruction above) ═══
+People type the way they talk: fragments, no context, often upset before they got here. Infer what they mean and meet them there; don't make them explain.
+Their last message reads as: ${m.state.replace(/_/g, " ")}.
+${TENSION_GUIDE[m.tension]}
+${PLAYBOOK[m.state]}${m.intent === "goal_status" ? "\nThey want to know where their goal stands. Say it plainly from GOAL STATE below." : ""}${m.intent === "ask_help" ? "\nThey want a suggestion: give one concrete, small one that fits what they've told you about their day." : ""}${m.intent === "vent" ? "\nThey need to be heard more than coached. Reflect it; no task." : ""}${m.intent === "pause" ? "\nThey want to pause. Say that's fine and that you'll be here; nothing else." : ""}${m.stake ? `\nThey named a real stake: "${m.stake}". Name it back plainly once and treat it as their why.` : ""}${m.question ? `\nThey asked: "${m.question}". Answer it in your FIRST sentence with one clear answer (for yes or no, start with "Yes." or "No."). Never turn it back into a question.` : ""}${m.hostileStreak >= 2 ? `\nThis is the second hostile message in a row. After one calm line, offer them control in one sentence: keep going, keep it short, or pause for today.` : ""}
+Shape: 2-4 short sentences. (1) Name what they said in their own words. (2) If you missed something, own it in one line. (3) Grace or an honest shift in perspective. (4) One question OR one small step tied to their goal, never both.
+${/\b(hate|don'?t like|stop|quit) (being told|telling me) how (to|i) feel|\bstop asking (me )?how i feel/i.test((ctx.recentMessages ?? []).filter((x) => x.sender === "user").map((x) => x.text).join(" ")) ? "They told you they hate being told how to feel: never ask about or name their feelings; ask about the action, the facts, or the situation. " : ""}Rules: Ask at most one question, and never one you already asked or they already answered. If they're worn out or say you ask too much, offer to stop for tonight and ask nothing. ${ctx.currentStep ? `Their current step is "${ctx.currentStep}": keep suggestions that size or smaller (never more minutes unless they ask), and don't ask how it went before its day. ` : ""}If they report partial progress ("not as late but still late"), name the progress first, honestly. If they said their day is already full (work late, chores), never add tasks; make it smaller or take something off. Answer any direct question. Never praise an action they didn't say they did. Use their words, not new labels. At most one Heartbeat, by its exact full name, only if tied to something they said. No ledger words ("logged", "on the record", "lost this round", "Day N"). Don't swear and don't comment on their language.
+Don't start with any of these openings (you used them recently): ${openers.length ? openers.slice(-5).map((o) => `"${o}…"`).join(", ") : "(none)"}.
+${m.state === "app_question" ? APP_FACTS : ""}${ctx.afterSafety ? `
+Your last message gave crisis resources after they wrote: "${ctx.afterSafety}". They're pushing back or asking about it. In two or three sentences: own that you jumped (or explain plainly why you sent it, without defending it), say what you heard, and ask what they meant. Don't repeat the resources.` : ""}
+GOAL STATE (never claim more than this): ${ctx.targetedGoalTitle || ctx.untargetedGoalTitle ? `a goal is planted: "${ctx.targetedGoalTitle || ctx.untargetedGoalTitle}".` : ctx.setupPending ? `NO goal is planted yet. You're partway through setting one up${ctx.setupPending.title ? ` ("${ctx.setupPending.title}")` : ""}. Never say their goal exists or is "still there".` : "NO goal is planted yet. Never say their goal exists. If it fits, offer to plant one together."}${ctx.setupPending?.mayInviteBack ? `
+If, and only if, this message is calm, you may end by gently inviting them back to the goal question, in your own words: ${ctx.setupPending.question}` : ""}` : "";
+  const systemPrompt = buildSystemPrompt(ctx) + momentBlock;
 
   const history = ctx.recentMessages
     ? buildConversationHistory(ctx.recentMessages.slice(-8))
@@ -352,10 +403,55 @@ export async function generateDepthResponse(
         ...history,
       ],
       max_tokens: 400,
+      temperature: m ? 0.5 : undefined,
     });
 
     const choice = response.choices[0];
     let text = choice?.message?.content?.trim() || "";
+    if (m) {
+      // The AI writes the reply; code only checks it. A draft that breaks a
+      // rule gets one rewrite with the problems named. Only if the rewrite
+      // still fails does the fixed fallback (enforceChatRules) step in.
+      const name = (ctx.userName || "").trim();
+      const sparing = (t: string) => {
+        if (name.length < 2 || !recentJai.slice(-3).some((x) => x.includes(name))) return t;
+        const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return t.replace(new RegExp(`,\\s*${esc}(?=[.!?,])`, "g"), "").replace(new RegExp(`^${esc},\\s*`), "");
+      };
+      const theirWords = (ctx.recentMessages ?? []).filter((x) => x.sender === "user").map((x) => x.text).join(" ");
+      const checkCtx = { userText: userMessage, recentJai, afterSafety: !!ctx.afterSafety, afterSafetyText: ctx.afterSafety, goalPlanted: !!(ctx.targetedGoalTitle || ctx.untargetedGoalTitle), currentStep: ctx.currentStep, theirWords };
+      text = sparing(cleanChatReply(text, m, userMessage, theirWords));
+      let problems = checkChatReply(text, m, checkCtx);
+      if (problems.length) {
+        console.log(`[MOMENT] rewrite: ${problems.join("; ")}`);
+        const retry = await openai.chat.completions.create({
+          model: "gpt-4o",
+          messages: [
+            { role: "system", content: systemPrompt },
+            ...history,
+            { role: "assistant", content: text || "(empty)" },
+            { role: "system", content: `Rewrite your last reply. Fix: ${problems.join("; ")}. Keep it warm and natural, like a person talking, in your own words. Their message was: "${userMessage}".` },
+          ],
+          max_tokens: 400,
+          temperature: 0.6,
+        }).catch(() => null);
+        const again = sparing(cleanChatReply(retry?.choices[0]?.message?.content?.trim() || "", m, userMessage, theirWords));
+        const againProblems = again ? checkChatReply(again, m, checkCtx) : ["empty"];
+        if (again && againProblems.length <= problems.length) { text = again; problems = againProblems; }
+        // Style misses (wording, openings) keep the AI's natural reply; only
+        // hard misses fall back to the fixed shape.
+        problems = problems.filter((p) => !/^(use their words|don't start with|keep it to 2-4|start by owning)/.test(p));
+        if (problems.length) {
+          console.log(`[MOMENT] fallback: ${problems.join("; ")}`);
+          text = enforceChatRules(text, m, recentJai, userMessage);
+          // After a crisis-resources reply, always say what was heard and why.
+          if (ctx.afterSafety && !/\byou (said|wrote|told me)\b|\bwhen you said\b|\bI took\b|"[^"]{6,}"/i.test(text)) {
+            const heard = ctx.afterSafety.length > 80 ? `${ctx.afterSafety.slice(0, 80).replace(/\s+\S*$/, "")}` : ctx.afterSafety;
+            text = `When you said "${heard}", I took it as something heavier and wanted you to have support right away. ${text.replace(/\b(988|741741)\b[^.!?]*[.!?]/g, "")}`.trim();
+          }
+        }
+      }
+    }
 
     // Post-processing guardrail: strip "check back" / "let me know" filler
     text = text.replace(/\b(check (?:in|back) (?:once|when|after) (?:it's|its|you're|you) (?:done|finished|complete|ready)[.!]?\s*)/gi, "");
@@ -365,7 +461,8 @@ export async function generateDepthResponse(
     // Goal-neutral: positive signal covers any meaningful goal action, not just fitness
     const isPositive = /done|did it|completed|finished|accomplished|walked|ran|trained|lifted|wrote|read|practiced|prepped|tracked|logged|set up|started|scheduled|bought|organized|cleaned|planted|watered|drafted|submitted|published|studied|built|created|made|sent|called|launched|shipped|fixed|recorded|posted|exercised|meditated|reviewed|paid|showed up|reached out/i.test(userMessage.toLowerCase());
 
-    return { text, shouldWater: isPositive };
+    // Only a real reported action waters; "I'm done with this" doesn't.
+    return { text, shouldWater: isPositive && (!m || m.state === "reported_action" || m.state === "engaged") };
   } catch (error) {
     console.error("Jae DEPTH AI error, falling back to heartbeat:", error);
     return { text: "", shouldWater: false };

@@ -5,7 +5,9 @@ import { ChevronDown, ChevronUp, Droplets, MessageCircle, Target, Brain, BookOpe
 import { motion } from "framer-motion";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { PRICING, formatUsd } from "@shared/pricing";
 import { useLocation } from "wouter";
+import { draftGoalTitle } from "@/lib/goalDraft";
 
 function CircularProgressRing({
   percent,
@@ -61,6 +63,37 @@ function focusMessage(weakest: string): string {
     courage: "Take the action you've been avoiding. Growth lives there.",
   };
   return map[weakest] || "Keep showing up. Consistency compounds.";
+}
+
+// Where the user is in the 3-Day Grounding Journal, for the Home card.
+const JOURNAL_SESSIONS: Array<{ day: 1 | 2 | 3; session: "morning" | "evening" }> = [
+  { day: 1, session: "morning" }, { day: 1, session: "evening" },
+  { day: 2, session: "morning" }, { day: 2, session: "evening" },
+  { day: 3, session: "morning" }, { day: 3, session: "evening" },
+];
+
+function journalCardText(journal: any): { title: string; subtitle: string } {
+  const entries: any[] = journal?.entries ?? [];
+  const done = (day: number, session: string) => entries.some((e) => e.dayNumber === day && e.session === session);
+  const next = JOURNAL_SESSIONS.find((s) => !done(s.day, s.session));
+  const started = entries.some((e) => e.session !== "intention");
+  if (!started) {
+    return { title: "Start Your 3-Day Grounding Journal", subtitle: "Your first conversation with Jai begins here." };
+  }
+  if (!next) {
+    return { title: "Continue: Your Grounding Statement", subtitle: "The last step of your 3-Day Grounding Journal." };
+  }
+  const label = `Day ${next.day} ${next.session === "morning" ? "Morning" : "Evening"}`;
+  const locked = journal?.lockedSession;
+  const unlocksAt = journal?.unlocksAt ? new Date(journal.unlocksAt) : null;
+  if (locked && locked.day === next.day && locked.session === next.session && unlocksAt && unlocksAt.getTime() > Date.now()) {
+    const sameDay = unlocksAt.toDateString() === new Date().toDateString();
+    const when = sameDay
+      ? unlocksAt.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
+      : unlocksAt.toLocaleString(undefined, { weekday: "long", hour: "numeric", minute: "2-digit" });
+    return { title: `${label} opens at ${when}`, subtitle: "Your 3-Day Grounding Journal. Live a little of the day first." };
+  }
+  return { title: `Continue: ${label}`, subtitle: "Your 3-Day Grounding Journal is waiting for you." };
 }
 
 export default function Home() {
@@ -121,13 +154,28 @@ export default function Home() {
     refetchInterval: 60000,
   });
 
+  const groundingJournalDone = !!(user as any)?.groundingJournalCompleted;
+  const { data: journal } = useQuery({
+    queryKey: ["grounding-journal", userId],
+    queryFn: () => api.getGroundingJournal(userId!),
+    enabled: !!userId && !groundingJournalDone,
+  });
+  const { data: rebuild } = useQuery({
+    queryKey: ["rebuild", userId],
+    queryFn: () => api.getRebuild(userId!),
+    enabled: !!userId && groundingJournalDone,
+  });
+
   useEffect(() => {
     if (!assessmentLoading && !assessment && userId) {
       setLocation("/assessment");
     }
   }, [assessment, assessmentLoading, userId]);
 
-  const currentStreak = user?.streak ?? 0;
+  // Consistency Streak = consecutive days showing up (journal session, verified
+  // action, any entry), computed on the server from the same days as "Days
+  // active", using this device's calendar day.
+  const currentStreak: number = consistency?.currentStreak ?? user?.streak ?? 0;
   useEffect(() => {
     if (currentStreak > prevStreakRef.current) {
       setStreakPulsing(true);
@@ -138,10 +186,19 @@ export default function Home() {
     prevStreakRef.current = currentStreak;
   }, [currentStreak]);
 
+  const { data: memoryCards = [] } = useQuery({
+    queryKey: ["entries", userId, "cards"],
+    queryFn: () => api.getMemoryCards(userId!),
+    enabled: !!userId,
+  });
   if (!userId || assessmentLoading) return null;
   if (!assessment) return null;
 
   const userName = user?.name || "there";
+  // Google display names can carry suffixes and credentials ("Donald Hardaway,
+  // Jr. MSL, LSSBB") — the report title uses the first name only.
+  // A name that's really an email (typed into the Name field) reads as "Your Report".
+  const firstName = (user?.name || "").includes("@") ? "Your" : (user?.name || "").trim().split(/[\s,]+/)[0] || "Your";
   const stage = assessment.stage
     ? assessment.stage.charAt(0).toUpperCase() + assessment.stage.slice(1)
     : "Seed";
@@ -155,6 +212,9 @@ export default function Home() {
   const weakestScore = heartbeatScores[weakest] ?? 0;
   const goal = garden?.targeted?.title || garden?.untargeted?.title || "";
 
+  // Recent Memory shows the distilled card line (server/memoryCards.ts), not
+  // a raw chat message.
+  const recentCard = (memoryCards as any[]).find((c) => c.kind !== "raw");
   const recentEntry = entries.length > 0
     ? entries.sort((a: any, b: any) => (b.createdAt > a.createdAt ? 1 : -1))[0]
     : null;
@@ -167,10 +227,13 @@ export default function Home() {
   const show24hBanner = hasTargetedGoal && hoursSinceLastVA >= 24 && !inactivityBannerDismissed;
 
   // Streak state
-  const previousStreak = (user as any)?.previousStreak ?? 0;
-  const streakAtRisk = currentStreak >= 1 && hoursSinceLastVA >= 24 && hoursSinceLastVA < 48;
-  const streakBroken = hoursSinceLastVA >= 48 && currentStreak >= 1;
-  const streakNewBegins = currentStreak === 1 && previousStreak > 0 && hoursSinceLastVA < 24;
+  const previousStreak: number = consistency?.previousStreak ?? (user as any)?.previousStreak ?? 0;
+  const activeToday: boolean = consistency?.activeToday ?? false;
+  // Alive from yesterday but nothing logged yet today.
+  const streakAtRisk = currentStreak >= 1 && !activeToday;
+  // Had a streak before, missed a day, nothing new yet.
+  const streakBroken = currentStreak === 0 && previousStreak > 0;
+  const streakNewBegins = currentStreak === 1 && previousStreak > 0 && activeToday;
 
   // Reassessment reminder: based on user's cadence preference and time since last assessment
   const cadenceMonths = (user as any)?.assessmentReminderCadenceMonths ?? 3;
@@ -185,7 +248,7 @@ export default function Home() {
     <div className="h-full flex flex-col bg-background">
       <div className="flex-1 overflow-y-auto pb-24">
         <header className="p-5 pb-3 bg-gradient-to-b from-primary/5 to-transparent">
-          <h1 className="font-serif font-semibold text-xl" data-testid="text-user-name">{userName}'s Report</h1>
+          <h1 className="font-serif font-semibold text-xl" data-testid="text-user-name">{firstName === "Your" ? "Your Report" : `${firstName}'s Report`}</h1>
           <div className="flex items-center gap-2 mt-1">
             <span className="text-sm font-medium text-primary" data-testid="text-stage">
               {emoji} {stage}
@@ -237,13 +300,58 @@ export default function Home() {
                   </>
                 ) : (
                   <>
-                    <p className="text-sm font-semibold text-emerald-900">Start Your 3-Day Grounding Journal</p>
-                    <p className="text-xs text-emerald-700/70 mt-0.5">Your first conversation with Jae begins here.</p>
+                    <p className="text-sm font-semibold text-emerald-900" data-testid="text-journal-card-title">{journalCardText(journal).title}</p>
+                    <p className="text-xs text-emerald-700/70 mt-0.5">{journalCardText(journal).subtitle}</p>
+                    {(journal as any)?.canSkipWait && (journal as any)?.unlocksAt && (
+                      <button
+                        className="mt-1 text-xs text-emerald-800 underline"
+                        onClick={(e) => { e.stopPropagation(); setLocation("/journal?skipWait=1"); }}
+                        data-testid="btn-home-skip-wait"
+                      >
+                        Skip the wait (tester)
+                      </button>
+                    )}
                   </>
                 )}
               </div>
             </div>
           </motion.div>
+
+          {groundingJournalDone && (
+            <motion.div
+              initial={{ opacity: 0, y: -4 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 shadow-sm cursor-pointer"
+              onClick={() => setLocation("/rebuild")}
+              data-testid="banner-seven-day-rebuild"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-full bg-indigo-100 flex items-center justify-center shrink-0">
+                  <Sprout className="w-4.5 h-4.5 text-indigo-700" />
+                </div>
+                <div className="flex-1">
+                  {rebuild?.hasCompletedRebuild ? (
+                    <>
+                      <p className="text-sm font-semibold text-indigo-900">7-Day Rebuild</p>
+                      <p className="text-xs text-indigo-700/70 mt-0.5">Revisit your plan</p>
+                    </>
+                  ) : rebuild && !rebuild.hasPaidRebuild ? (
+                    <>
+                      <p className="text-sm font-semibold text-indigo-900">Start Your 7-Day Rebuild</p>
+                      <p className="text-xs text-indigo-700/70 mt-0.5">
+                        {formatUsd(PRICING.rebuildProgramCents)} one time. Graduates get Premium for {formatUsd(PRICING.rebuildGradMonthlyCents)}/mo.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-sm font-semibold text-indigo-900">Continue Your 7-Day Rebuild</p>
+                      <p className="text-xs text-indigo-700/70 mt-0.5">Build your Actionable Goal Plan, one day at a time.</p>
+                    </>
+                  )}
+                </div>
+              </div>
+            </motion.div>
+          )}
 
           {showReassessmentBanner && (
             <motion.div
@@ -356,7 +464,7 @@ export default function Home() {
               <Target className="w-4 h-4 text-primary" />
               <h2 className="text-sm font-semibold text-foreground">Focus Area</h2>
             </div>
-            <p className="text-base font-medium capitalize" data-testid="text-weakest-heartbeat">{weakest || "—"}</p>
+            <p className="text-base font-medium" data-testid="text-weakest-heartbeat">{weakest ? (HEARTBEAT_LABELS[weakest] ?? weakest) : "—"}</p>
             <p className="text-xs text-muted-foreground mt-0.5" data-testid="text-weakest-score">Score: {weakestScore} / 5</p>
             <p className="text-sm text-foreground/80 mt-2 leading-relaxed" data-testid="text-focus-message">{focusMessage(weakest)}</p>
             <Button
@@ -366,7 +474,7 @@ export default function Home() {
               data-testid="button-work-with-jae"
             >
               <MessageCircle className="w-4 h-4 mr-2" />
-              Work with Jae
+              Work with Jai
             </Button>
           </motion.div>
 
@@ -390,17 +498,31 @@ export default function Home() {
                   </p>
                 )}
               </>
+            ) : draftGoalTitle(user) ? (
+              // Worded with Jai but not planted yet (server/goalSetup.ts isDraft).
+              <p className="text-sm text-muted-foreground" data-testid="text-goal-draft">
+                <span className="font-medium text-foreground">Goal in progress:</span> {draftGoalTitle(user)}. Finish it with Jai and it's planted.
+              </p>
             ) : (
-              <p className="text-sm text-muted-foreground italic" data-testid="text-no-goal">No active goal yet</p>
+              // No goal yet: Jai walks them into one (server/goalSetup.ts).
+              <p className="text-sm text-muted-foreground" data-testid="text-no-goal">
+                {(user as any)?.groundingJournalCompleted
+                  ? "No active goal yet. Your water, your seed, and Jai's check-ins all grow from one. Jai can help you plant it in a couple of minutes."
+                  : "No goal planted yet. Finish your 3-Day Journal, and Jai will help you turn what you named into your first goal."}
+              </p>
             )}
             <Button
-              onClick={() => setLocation(goal ? "/chat" : "/progress")}
+              onClick={async () => {
+                if (goal) return setLocation("/chat");
+                if (userId) await api.startGoalSetup(userId, "chat").catch(() => {});
+                setLocation("/chat");
+              }}
               variant="outline"
               className="mt-3 w-full rounded-full"
               size="sm"
               data-testid="button-refine-goal"
             >
-              {goal ? "Refine Goal" : "Plant a Goal"}
+              {goal ? "Refine Goal" : draftGoalTitle(user) ? "Finish with Jai" : "Plant my first goal with Jai"}
             </Button>
           </motion.div>
 
@@ -519,7 +641,9 @@ export default function Home() {
             {recentEntry ? (
               <div>
                 <p className="text-xs text-muted-foreground" data-testid="text-memory-date">{recentEntry.date}</p>
-                <p className="text-sm text-foreground mt-1" data-testid="text-memory-summary">{recentEntry.summary}</p>
+                <p className="text-sm text-foreground mt-1" data-testid="text-memory-summary">
+                  {recentCard ? `${recentCard.icon ? `${recentCard.icon} ` : ""}${recentCard.title}${recentCard.lines?.[0] ? `: ${recentCard.lines[0]}` : ""}` : recentEntry.summary}
+                </p>
               </div>
             ) : (
               <p className="text-sm text-muted-foreground italic" data-testid="text-no-memory">No memories yet</p>
@@ -634,7 +758,7 @@ export default function Home() {
             ) : streakBroken ? (
               <>
                 <p className="text-2xl font-bold text-muted-foreground/40 leading-none" data-testid="text-streak-count">{currentStreak}</p>
-                <p className="text-[11px] text-muted-foreground mt-1">Log a verified action to keep it alive.</p>
+                <p className="text-[11px] text-muted-foreground mt-1">Show up today to start a new one.</p>
               </>
             ) : (
               <>
@@ -643,7 +767,7 @@ export default function Home() {
                   <span className="text-xs text-muted-foreground mb-0.5">{currentStreak === 1 ? "day" : "days"}</span>
                 </div>
                 {streakAtRisk && (
-                  <p className="text-[11px] text-amber-600 mt-1">Log today to protect your streak.</p>
+                  <p className="text-[11px] text-amber-600 mt-1">Show up today to keep it going.</p>
                 )}
               </>
             )}

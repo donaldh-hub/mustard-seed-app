@@ -18,10 +18,14 @@ import {
 } from "@/components/ui/alert-dialog";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { UpgradePrompt } from "@/components/UpgradePrompt";
 import { useLocation } from "wouter";
 import { useEffect, useState } from "react";
 import { applyTheme, getStoredTheme } from "@/lib/theme";
-import JaeAvatar from "@assets/file_000000006e04620e9931a4040836810b_1771384491714.png";
+import { BillingIntervalToggle, type BillingInterval } from "@/components/BillingIntervalToggle";
+import { GraduateRateNote } from "@/components/GraduateRateNote";
+import JaeAvatar from "@assets/jai-avatar.png";
+import { draftGoalTitle } from "@/lib/goalDraft";
 
 const STAGE_EMOJI: Record<string, string> = { seed: "🌱", sprout: "🌿", growth: "🌳", bloom: "🌸" };
 const HEARTBEAT_LABELS: Record<string, string> = {
@@ -65,6 +69,14 @@ export default function Profile() {
     enabled: !!userId,
   });
 
+  const hasTrends = user?.featureLimits?.heartbeatTrends === true;
+  const { data: trends } = useQuery({
+    queryKey: ["heartbeat-trends", userId],
+    queryFn: () => api.getHeartbeatTrends(userId!),
+    enabled: !!userId && hasTrends,
+  });
+  const [upgradeFeature, setUpgradeFeature] = useState<string | null>(null);
+
   const signOut = useStore((s) => s.signOut);
 
   const [notificationsOn, setNotificationsOn] = useState(() => {
@@ -76,13 +88,19 @@ export default function Profile() {
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [stripeConfigured, setStripeConfigured] = useState<boolean | null>(null);
+  const [annualAvailable, setAnnualAvailable] = useState(false);
+  const [billingInterval, setBillingInterval] = useState<BillingInterval>("month");
   const [theme, setTheme] = useState<"light" | "dark">(() => getStoredTheme());
   const [dataCleared, setDataCleared] = useState(false);
   const [exportLoading, setExportLoading] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
+  const [startOverLoading, setStartOverLoading] = useState(false);
+  const [startOverError, setStartOverError] = useState<string | null>(null);
 
   useEffect(() => {
-    api.getStripeConfig().then((cfg) => setStripeConfigured(cfg.configured)).catch(() => setStripeConfigured(false));
+    api.getStripeConfig()
+      .then((cfg) => { setStripeConfigured(cfg.configured); setAnnualAvailable(!!cfg.annualAvailable); })
+      .catch(() => setStripeConfigured(false));
   }, []);
 
   const updateSettingsMut = useMutation({
@@ -122,6 +140,25 @@ export default function Profile() {
     setResetLoading(false);
   };
 
+  // Test accounts only: wipe the account back to brand new, then reload so
+  // the app routes it like a first sign-in (Welcome → assessment → journal).
+  const handleStartOver = async () => {
+    if (!userId) return;
+    setStartOverError(null);
+    setStartOverLoading(true);
+    try {
+      await api.startOver(userId);
+      Object.keys(localStorage)
+        .filter((k) => k !== "pref_theme")
+        .forEach((k) => localStorage.removeItem(k));
+      sessionStorage.clear();
+      window.location.href = "/";
+    } catch {
+      setStartOverError("Couldn't start over. Please try again.");
+      setStartOverLoading(false);
+    }
+  };
+
   const handleClearLocalData = () => {
     const preserve = new Set(["pref_theme"]);
     Object.keys(localStorage)
@@ -137,7 +174,7 @@ export default function Profile() {
     setCheckoutError(null);
     setCheckoutLoading(true);
     try {
-      const { url } = await api.createStripeCheckout(userId);
+      const { url } = await api.createStripeCheckout(userId, billingInterval);
       window.location.href = url;
     } catch (err: any) {
       setCheckoutError(err.message?.includes("not configured")
@@ -240,6 +277,50 @@ export default function Profile() {
               </div>
             )}
 
+            {hasTrends ? (
+              trends && trends.length >= 2 ? (
+                <div className="space-y-2 mb-4" data-testid="section-heartbeat-trends">
+                  <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                    Heartbeat Trends · {trends.length} check-ins
+                  </p>
+                  {Object.keys(HEARTBEAT_LABELS).map((key) => {
+                    const series = trends.map((t) => t.heartbeatScores?.[key] ?? 0);
+                    const first = series[0];
+                    const latest = series[series.length - 1];
+                    const delta = latest - first;
+                    return (
+                      <div key={key} className="flex items-center justify-between gap-3 text-sm">
+                        <span className="text-foreground truncate">{HEARTBEAT_LABELS[key]}</span>
+                        <span className="flex items-center gap-2 shrink-0">
+                          <span className="flex items-end gap-0.5 h-4" aria-hidden>
+                            {series.slice(-6).map((v, i) => (
+                              <span key={i} className="w-1.5 rounded-sm bg-primary/60" style={{ height: `${Math.max(15, (v / 5) * 100)}%` }} />
+                            ))}
+                          </span>
+                          <span className={`font-semibold tabular-nums ${delta > 0 ? "text-primary" : delta < 0 ? "text-orange-500" : "text-muted-foreground"}`}>
+                            {first} → {latest}
+                          </span>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground mb-4" data-testid="text-trends-empty">
+                  Retake your assessment to start your Heartbeat Trends.
+                </p>
+              )
+            ) : (
+              <button
+                onClick={() => setUpgradeFeature("heartbeat_trends")}
+                className="mb-4 w-full flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-left text-sm text-amber-900"
+                data-testid="button-upgrade-trends"
+              >
+                <Crown className="w-4 h-4 shrink-0" />
+                <span>See how each heartbeat moves over time with Premium.</span>
+              </button>
+            )}
+
             {assessmentDate && (
               <p className="text-xs text-muted-foreground">Last taken: {assessmentDate}</p>
             )}
@@ -255,7 +336,11 @@ export default function Profile() {
                <div className="mt-1 w-2 h-2 rounded-full bg-primary" />
                <div>
                  <p className="font-medium text-foreground">Big Goal</p>
-                 <p className="text-sm text-muted-foreground" data-testid="text-goal">{garden?.targeted?.title || garden?.untargeted?.title || user.goals?.[0] || "Not set yet — tell Jae 'Save: my goal is...'"}</p>
+                 <p className="text-sm text-muted-foreground" data-testid="text-goal">{garden?.targeted?.title || garden?.untargeted?.title || user.goals?.[0] || (draftGoalTitle(user)
+                   ? `In progress: ${draftGoalTitle(user)}. Finish it with Jai in Chat.`
+                   : user.groundingJournalCompleted
+                   ? "Not set yet. Tap \"Plant my first goal with Jai\" on Home, and Jai will walk you through it."
+                   : "Not set yet. When you finish the Grounding Journal, Jai will walk you through setting your first goal.")}</p>
                  {(garden?.targeted?.emotionalWhy || garden?.untargeted?.emotionalWhy) && (
                    <p className="text-xs text-muted-foreground/70 italic mt-0.5" data-testid="text-goal-why">"{garden?.targeted?.emotionalWhy || garden?.untargeted?.emotionalWhy}"</p>
                  )}
@@ -411,6 +496,48 @@ export default function Profile() {
           <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
             Data Management
           </h2>
+          {user?.canStartOver && (
+            <>
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button
+                    variant="outline"
+                    className="w-full rounded-xl h-12 justify-start text-red-600 border-red-200 hover:bg-red-50"
+                    disabled={startOverLoading}
+                    data-testid="button-start-over"
+                  >
+                    {startOverLoading ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <RotateCcw className="w-4 h-4 mr-2" />}
+                    {startOverLoading ? "Starting over…" : "Start Over From Scratch (tester)"}
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Start over from scratch?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      This permanently deletes your assessment, journal, goals, chat with Jai, photos, and Rebuild progress. You keep this login and anything you've paid for. You'll start again like a brand-new user.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancel</AlertDialogCancel>
+                    <AlertDialogAction
+                      className="bg-red-600 hover:bg-red-700 text-white"
+                      onClick={handleStartOver}
+                    >
+                      Yes, delete everything
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+              {startOverError ? (
+                <p className="text-xs text-red-600">{startOverError}</p>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Only HARDAWAYAI test accounts see this. Wipes everything so you can run the whole new-user flow again.
+                </p>
+              )}
+            </>
+          )}
+
           <Button
             onClick={handleExportData}
             variant="outline"
@@ -484,7 +611,7 @@ export default function Profile() {
                   {trialDays && trialDays > 0 ? `${trialDays} day${trialDays !== 1 ? "s" : ""} left on Premium trial` : "Upgrade to Premium"}
                 </p>
                 <p className="text-xs text-amber-700/80 mt-0.5 leading-snug">
-                  Unlock deep AI coaching, photo memories, and full heartbeat analytics.
+                  Unlock a second goal, weighted water, Heartbeat Trends, deep weekly reviews, and monthly recalibration.
                 </p>
               </div>
             </div>
@@ -501,6 +628,12 @@ export default function Profile() {
                 <AlertCircle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
                 <p className="text-xs text-amber-700">Payment processing is coming soon. Check back shortly.</p>
               </div>
+            )}
+
+            {user.hasCompletedRebuild && <GraduateRateNote className="mt-3" />}
+
+            {stripeConfigured !== false && annualAvailable && (
+              <BillingIntervalToggle value={billingInterval} onChange={setBillingInterval} className="mt-4" />
             )}
 
             {stripeConfigured !== false && (
@@ -536,6 +669,7 @@ export default function Profile() {
           Sign Out
         </Button>
       </div>
+      <UpgradePrompt feature={upgradeFeature ?? ""} show={!!upgradeFeature} onClose={() => setUpgradeFeature(null)} />
     </div>
   );
 }

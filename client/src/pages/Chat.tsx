@@ -1,7 +1,7 @@
+import { readPhotoMeta, canCaptureWithCamera } from "@/lib/photoMeta";
 import React, { useState, useRef, useEffect, useCallback, Fragment, useMemo } from "react";
 import { useStore } from "@/lib/store";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
 import { Send, Plus, Camera, Image, X, Droplets, Loader2, RotateCcw, Ban, Sprout, PenLine, CheckCircle2, Zap, Trophy } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -11,9 +11,10 @@ import { useLocation } from "wouter";
 import { useUpload, type UploadPhase } from "@/hooks/use-upload";
 import { persistImage, restoreImage, clearImage } from "@/lib/imageStore";
 import { syncUserProgressState } from "@/lib/syncProgressState";
-import JaeAvatar from "@assets/file_000000006e04620e9931a4040836810b_1771384491714.png";
+import JaeAvatar from "@assets/jai-avatar.png";
 import { GoalCompletionCeremony, type GoalCompletionCeremonyPayload } from "@/components/GoalCompletionCeremony";
 import { getLocalDateStr, getUserTimezone } from "@/lib/dateUtils";
+import { renderInlineMarkdown } from "@/lib/inlineMarkdown";
 
 function MiniWaterCup({ fillPercent, animating }: { fillPercent: number; animating: boolean }) {
   const clamped = Math.max(0, Math.min(fillPercent, 100));
@@ -50,7 +51,7 @@ const QUICK_GOALS = [
 
 const WELCOME_TEXT = `Welcome. I'm glad you're here.
 
-I'm Jae — your accountability partner. My job is to help you turn small actions into real growth.
+I'm Jai — your accountability partner. My job is to help you turn small actions into real growth.
 
 Around here we plant goals like seeds. Every action you take adds water and helps that seed grow.
 
@@ -83,7 +84,7 @@ const PHASE_LABELS: Record<UploadPhase, string> = {
   UPLOADING_DIRECT: "Uploading...",
   UPLOADING_PROXY: "Uploading...",
   CONFIRMED_STORED: "Photo stored. Analyzing...",
-  ANALYZING: "Jae is reviewing your photo...",
+  ANALYZING: "Jai is reviewing your photo...",
   MEMORY_SAVING: "Saving to journal...",
   COMPLETE_SUCCESS: "Done!",
   FAILED: "",
@@ -210,6 +211,25 @@ function NudgeCard({
       </div>
     </motion.div>
   );
+}
+
+// Answer buttons for Jai's guided goal setup (server/goalSetup.ts sends the
+// same phrases back through the normal chat route; typing works too).
+function goalSetupButtons(msg: { messageType?: string; text?: string }): string[] | null {
+  if (msg.messageType === "goal_offer") {
+    return /kept coming back to/.test(msg.text ?? "")
+      ? ["Yes, make this my goal", "Create a different goal", "Not yet"]
+      : ["Set up my first goal", "Not yet"];
+  }
+  if (msg.messageType === "goal_confirm") return ["Plant it", "Change something"];
+  // App tour and Main Struggle offer (server/tour.ts).
+  if (msg.messageType === "tour_welcome") {
+    return /plant your first goal/.test(msg.text ?? "") ? ["Show me around", "Plant my first goal"] : ["Show me around", "I'll explore"];
+  }
+  if (msg.messageType?.startsWith("tour_step_")) return ["Next", "Skip the rest"];
+  if (msg.messageType === "tour_end") return ["Yes, let's do it", "Not yet"];
+  if (msg.messageType === "struggle_offer") return ["Yes, save it", "Not quite"];
+  return null;
 }
 
 type ReflectionQualification = "reflectionEntry" | "tooShort" | "duplicate";
@@ -391,9 +411,19 @@ export default function Chat() {
   const { toast } = useToast();
   const [, setLocation] = useLocation();
   const [input, setInput] = useState("");
+  // The message just sent, shown right away as the user's bubble while Jai
+  // replies. Cleared once the saved copy arrives from the server, or on error.
+  const [pendingMessage, setPendingMessage] = useState<{ text: string; sentAt: number } | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  // Extra height the message box has grown past one line, so the message
+  // list keeps its last bubble clear of the box.
+  const [composerExtra, setComposerExtra] = useState(0);
   const [showAttach, setShowAttach] = useState(false);
   const [showCreateOwn, setShowCreateOwn] = useState(false);
-  const [photoPreview, setPhotoPreview] = useState<{ file: File; url: string } | null>(null);
+  // source: which button picked the photo (camera capture vs. a file) — the
+  // server treats a gallery file as today's proof only with today's capture date.
+  const [photoPreview, setPhotoPreview] = useState<{ file: File; url: string; source?: "camera" | "gallery" } | null>(null);
+  const hasCamera = canCaptureWithCamera();
   const [waterAnimating, setWaterAnimating] = useState(false);
   const [localFillPercent, setLocalFillPercent] = useState<number | null>(null);
   const [inlineCards, setInlineCards] = useState<Record<string,
@@ -494,6 +524,15 @@ export default function Chat() {
     enabled: !!userId,
   });
 
+  // Keeps "Jai is typing" up from send until his reply is actually loaded
+  // (the send returns before the message list refetches).
+  const [awaitingReply, setAwaitingReply] = useState(false);
+  useEffect(() => {
+    if (!awaitingReply) return;
+    const t = setTimeout(() => setAwaitingReply(false), 15000);
+    return () => clearTimeout(t);
+  }, [awaitingReply]);
+
   const sendMutation = useMutation({
     mutationFn: (text: string) => {
       const localDate = getLocalDateStr();
@@ -501,6 +540,8 @@ export default function Chat() {
       return api.sendMessage(userId!, text, localDate, userTimezone);
     },
     onSuccess: (data, sentText) => {
+      setAwaitingReply(true);
+      qc.refetchQueries({ queryKey: ["messages", userId] }).finally(() => setAwaitingReply(false));
       const category = data?.titan?.category;
       const jaeId = data?.jaeMessage?.id;
 
@@ -516,6 +557,15 @@ export default function Chat() {
         qc.invalidateQueries({ queryKey: ["messages", userId] });
         qc.invalidateQueries({ queryKey: ["entries", userId] });
         qc.invalidateQueries({ queryKey: ["weekly-review-status", userId] });
+        // Non-VA/AR messages still include goal creation (e.g. "save: my goal is...")
+        // and goal-type confirmations, both of which change garden state. Without
+        // this, Home's Goal card stays stale ("No active goal yet") until a hard reload.
+        qc.invalidateQueries({ queryKey: ["garden", userId] });
+        if (data?.goalPlanted) {
+          qc.invalidateQueries({ queryKey: ["user", userId] });
+          qc.invalidateQueries({ queryKey: ["goals", userId] });
+          qc.invalidateQueries({ queryKey: ["consistency", userId] });
+        }
       }
 
       if (data?.water?.awarded) {
@@ -537,7 +587,7 @@ export default function Chat() {
         }
       }
 
-      // Set inline confirmation / nudge / reflection card for this Jae message
+      // Set inline confirmation / nudge / reflection card for this Jai message
       if (jaeId) {
         const qualification = data?.entryQualification as ReflectionQualification | "verifiedAction" | null | undefined;
         if ((category === "VA" || category === "AR") && data?.goalCompleted) {
@@ -614,8 +664,8 @@ export default function Chat() {
             ...prev,
             [jaeId]: { type: "nudge", text: sentText },
           }));
-        } else if (category === "RW" && qualification === "reflectionEntry") {
-          // Reflection card: acknowledge RW entries saved as memory
+        } else if (category === "RW" && qualification === "reflectionEntry" && data?.reflectionSaved) {
+          // Reflection card: only when a reflection was actually saved to Memory
           setInlineCards(prev => ({
             ...prev,
             [jaeId]: { type: "reflection", qualification: "reflectionEntry" },
@@ -623,10 +673,18 @@ export default function Chat() {
         }
       }
     },
+    onError: (_err, sentText) => {
+      // Don't lose what they typed: put it back in the box.
+      setPendingMessage(null);
+      setInput((current) => current || sentText);
+    },
   });
 
   const photoMutation = useMutation({
-    mutationFn: async ({ file, caption }: { file: File; caption: string }) => {
+    mutationFn: async ({ file, caption, source }: { file: File; caption: string; source?: "camera" | "gallery" }) => {
+      // Read the fingerprint and dates from the original file before
+      // compression drops its metadata.
+      const meta = await readPhotoMeta(file);
       const uploadResult = await uploadFile(file);
       if (!uploadResult) throw new Error("Upload failed");
 
@@ -642,6 +700,11 @@ export default function Chat() {
           caption: caption || undefined,
           localDate,
           uploadAttemptId,
+          source: source ?? "gallery",
+          contentHash: meta.contentHash,
+          lastModified: meta.lastModified,
+          capturedAt: meta.capturedAt,
+          userTimezone: getUserTimezone(),
         });
 
         setMemorySaving();
@@ -734,20 +797,44 @@ export default function Chat() {
   });
 
   useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [messages, sendMutation.isPending, photoMutation.isPending]);
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    // Again after layout settles (reply buttons, images), so the newest
+    // message is never left below the fold.
+    const raf = requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; });
+    return () => cancelAnimationFrame(raf);
+  }, [messages, sendMutation.isPending, awaitingReply, photoMutation.isPending, pendingMessage, composerExtra]);
+
+  useEffect(() => {
+    if (!pendingMessage) return;
+    const saved = (messages as any[]).some(
+      (m) => m.sender === "user" && m.text === pendingMessage.text &&
+        (!m.createdAt || new Date(m.createdAt).getTime() >= pendingMessage.sentAt - 60_000),
+    );
+    if (saved) setPendingMessage(null);
+  }, [messages, pendingMessage]);
+
+  // Grow the message box with what's typed (up to ~6 lines, then scroll).
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const h = Math.min(el.scrollHeight, 144);
+    el.style.height = `${h}px`;
+    setComposerExtra(Math.max(0, h - 48));
+  }, [input]);
 
   const handleSend = () => {
     if (photoPreview) {
       if (photoMutation.isPending || (phase !== "IDLE" && phase !== "FAILED" && phase !== "CANCELED")) return;
-      photoMutation.mutate({ file: photoPreview.file, caption: input.trim() });
+      photoMutation.mutate({ file: photoPreview.file, caption: input.trim(), source: photoPreview.source });
       return;
     }
     if (!input.trim() || sendMutation.isPending) return;
     const text = input;
     setInput("");
+    setPendingMessage({ text, sentAt: Date.now() });
     sendMutation.mutate(text);
   };
 
@@ -771,9 +858,10 @@ export default function Chat() {
     resetUpload();
     photoMutation.reset();
 
+    const source = e.target === cameraInputRef.current ? "camera" as const : "gallery" as const;
     const url = await persistImage(file);
 
-    setPhotoPreview({ file, url });
+    setPhotoPreview({ file, url, source });
     setShowAttach(false);
 
     e.target.value = "";
@@ -802,14 +890,14 @@ export default function Chat() {
     <div className="h-full flex flex-col bg-background relative">
       <header className="p-4 border-b border-border/40 bg-white/50 backdrop-blur-sm sticky top-0 z-10 flex items-center gap-3">
         <div className="w-10 h-10 rounded-full bg-gradient-to-br from-primary/20 to-secondary/30 flex items-center justify-center border border-white shadow-sm overflow-hidden">
-          <img src={JaeAvatar} alt="Jae" className="w-full h-full object-cover" />
+          <img src={JaeAvatar} alt="Jai" className="w-full h-full object-cover" />
         </div>
         <div className="flex-1">
-          <h1 className="font-serif font-semibold text-lg" data-testid="text-jae-name">Jae M. Seed</h1>
+          <h1 className="font-serif font-semibold text-lg" data-testid="text-jae-name">Jai M. Seed</h1>
           <p className="text-xs text-muted-foreground flex items-center gap-1" data-testid="text-current-stage">
             {assessment ? (
               <>
-                Current Stage: {assessment.stage.charAt(0).toUpperCase() + assessment.stage.slice(1)} {stageEmoji[assessment.stage] || ""}
+                Assessment: {assessment.stage.charAt(0).toUpperCase() + assessment.stage.slice(1)} {stageEmoji[assessment.stage] || ""}
               </>
             ) : (
               <>
@@ -829,7 +917,8 @@ export default function Chat() {
 
       <div
         ref={scrollRef}
-        className="flex-1 overflow-y-auto p-4 space-y-4 pb-32"
+        className="flex-1 overflow-y-auto p-4 space-y-4 pb-48"
+        style={composerExtra ? { paddingBottom: 192 + composerExtra } : undefined}
       >
         {isLoading && (
           <div className="text-center text-muted-foreground text-sm py-8">Loading messages...</div>
@@ -844,7 +933,7 @@ export default function Chat() {
             data-testid="card-inactivity-48h"
           >
             <div className="w-10 h-10 rounded-full overflow-hidden border border-white shadow-sm shrink-0 mb-1">
-              <img src={JaeAvatar} alt="Jae" className="w-full h-full object-cover" />
+              <img src={JaeAvatar} alt="Jai" className="w-full h-full object-cover" />
             </div>
             <div className="relative max-w-[80%] px-4 py-3 rounded-2xl shadow-sm text-sm leading-relaxed bg-white text-foreground rounded-bl-sm border border-amber-200">
               <p>Still building this goal? What is the next smallest action?</p>
@@ -866,7 +955,7 @@ export default function Chat() {
           >
             <div className="flex items-end gap-2 justify-start">
               <div className="w-10 h-10 rounded-full overflow-hidden border border-white shadow-sm shrink-0 mb-1">
-                <img src={JaeAvatar} alt="Jae" className="w-full h-full object-cover" />
+                <img src={JaeAvatar} alt="Jai" className="w-full h-full object-cover" />
               </div>
               <div className="max-w-[80%] px-4 py-3 rounded-2xl shadow-sm text-sm leading-relaxed bg-white text-foreground rounded-bl-sm border border-border/50 whitespace-pre-wrap" data-testid="text-welcome-message">
                 {WELCOME_TEXT}
@@ -914,7 +1003,7 @@ export default function Chat() {
                 className="flex items-end gap-2 justify-start"
               >
                 <div className="w-10 h-10 rounded-full overflow-hidden border border-white shadow-sm shrink-0 mb-1">
-                  <img src={JaeAvatar} alt="Jae" className="w-full h-full object-cover" />
+                  <img src={JaeAvatar} alt="Jai" className="w-full h-full object-cover" />
                 </div>
                 <div className="max-w-[80%] px-4 py-3 rounded-2xl shadow-sm text-sm leading-relaxed bg-white text-foreground rounded-bl-sm border border-border/50 whitespace-pre-wrap" data-testid="text-create-own-message">
                   {CREATE_OWN_TEXT}
@@ -931,7 +1020,7 @@ export default function Chat() {
             className="flex items-end gap-2 justify-start"
           >
             <div className="w-10 h-10 rounded-full overflow-hidden border border-white shadow-sm shrink-0 mb-1">
-              <img src={JaeAvatar} alt="Jae" className="w-full h-full object-cover" />
+              <img src={JaeAvatar} alt="Jai" className="w-full h-full object-cover" />
             </div>
             <div className="max-w-[80%] px-4 py-3 rounded-2xl shadow-sm text-sm leading-relaxed bg-white text-foreground rounded-bl-sm border border-border/50">
               Ready when you are. What's on your mind?
@@ -952,7 +1041,7 @@ export default function Chat() {
               >
                 {msg.sender === "jae" && (
                   <div className="w-10 h-10 rounded-full overflow-hidden border border-white shadow-sm shrink-0 mb-1">
-                    <img src={JaeAvatar} alt="Jae" className="w-full h-full object-cover" />
+                    <img src={JaeAvatar} alt="Jai" className="w-full h-full object-cover" />
                   </div>
                 )}
 
@@ -988,7 +1077,7 @@ export default function Chat() {
                     </div>
                   )}
                   <div className="px-4 py-3 whitespace-pre-wrap">
-                    {msg.text}
+                    {renderInlineMarkdown(msg.text)}
                   </div>
                 </div>
 
@@ -999,7 +1088,24 @@ export default function Chat() {
                 )}
               </motion.div>
 
-              {/* Inline reward / nudge cards after each Jae message */}
+              {/* Guided goal setup: answer buttons under Jai's latest offer / confirm */}
+              {msg.sender === "jae" && msg.id === messages[messages.length - 1]?.id && goalSetupButtons(msg) && (
+                <div className="flex flex-wrap gap-2 ml-12 mb-3" data-testid="goal-setup-buttons">
+                  {goalSetupButtons(msg)!.map((label) => (
+                    <button
+                      key={label}
+                      onClick={() => { setInput(""); sendMutation.mutate(label); }}
+                      disabled={sendMutation.isPending}
+                      className="px-3 py-2 rounded-xl border border-primary bg-primary/10 text-primary text-sm font-semibold hover:bg-primary/20 disabled:opacity-50"
+                      data-testid="button-goal-setup"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Inline reward / nudge cards after each Jai message */}
               {msg.sender === "jae" && card && card.type !== "dismissed" && (
                 <AnimatePresence>
                   {card.type === "reward" && (
@@ -1058,18 +1164,38 @@ export default function Chat() {
           );
         })}
 
-        {isTextSending && (
+        {pendingMessage && (
           <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            className="flex items-center gap-2 text-muted-foreground text-xs ml-14"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            className="flex items-end gap-2 mb-1 justify-end"
+            data-testid="chat-pending-user-message"
           >
-            <div className="flex gap-1">
-              <span className="w-1.5 h-1.5 bg-muted-foreground/40 rounded-full animate-bounce [animation-delay:-0.3s]" />
-              <span className="w-1.5 h-1.5 bg-muted-foreground/40 rounded-full animate-bounce [animation-delay:-0.15s]" />
-              <span className="w-1.5 h-1.5 bg-muted-foreground/40 rounded-full animate-bounce" />
+            <div className="max-w-[80%] px-4 py-3 rounded-2xl rounded-br-sm shadow-sm text-sm leading-relaxed bg-primary text-primary-foreground whitespace-pre-wrap">
+              {pendingMessage.text}
             </div>
-            Jae is thinking...
+          </motion.div>
+        )}
+
+        {(isTextSending || awaitingReply) && (
+          <motion.div
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ delay: 0.35 }}
+            className="flex items-end gap-2 mb-1 justify-start"
+            aria-label="Jai is typing"
+            data-testid="chat-jai-typing"
+          >
+            <div className="w-10 h-10 rounded-full overflow-hidden border border-white shadow-sm shrink-0 mb-1">
+              <img src={JaeAvatar} alt="Jai" className="w-full h-full object-cover" />
+            </div>
+            <div className="px-4 py-3.5 rounded-2xl rounded-bl-sm shadow-sm bg-white border border-border/50">
+              <div className="flex gap-1.5">
+                <span className="w-2 h-2 bg-muted-foreground/50 rounded-full animate-bounce [animation-delay:-0.3s]" />
+                <span className="w-2 h-2 bg-muted-foreground/50 rounded-full animate-bounce [animation-delay:-0.15s]" />
+                <span className="w-2 h-2 bg-muted-foreground/50 rounded-full animate-bounce" />
+              </div>
+            </div>
           </motion.div>
         )}
       </div>
@@ -1169,21 +1295,25 @@ export default function Chat() {
               exit={{ opacity: 0, y: 10 }}
               className="flex gap-2 mb-1"
             >
-              <button
-                onClick={() => cameraInputRef.current?.click()}
-                className="flex items-center gap-2 px-4 py-2 bg-white rounded-full border border-border shadow-sm text-sm hover:bg-muted transition-colors"
-                data-testid="button-take-photo"
-              >
-                <Camera className="w-4 h-4 text-primary" />
-                Take Photo
-              </button>
+              {/* Desktop browsers have no camera capture — the input just opens a
+                  file picker — so "Take Photo" only shows on phones/tablets. */}
+              {hasCamera && (
+                <button
+                  onClick={() => cameraInputRef.current?.click()}
+                  className="flex items-center gap-2 px-4 py-2 bg-white rounded-full border border-border shadow-sm text-sm hover:bg-muted transition-colors"
+                  data-testid="button-take-photo"
+                >
+                  <Camera className="w-4 h-4 text-primary" />
+                  Take Photo
+                </button>
+              )}
               <button
                 onClick={() => fileInputRef.current?.click()}
                 className="flex items-center gap-2 px-4 py-2 bg-white rounded-full border border-border shadow-sm text-sm hover:bg-muted transition-colors"
                 data-testid="button-choose-gallery"
               >
                 <Image className="w-4 h-4 text-primary" />
-                Gallery
+                {hasCamera ? "Gallery" : "Upload photo"}
               </button>
             </motion.div>
           )}
@@ -1191,7 +1321,7 @@ export default function Chat() {
 
         <form
           onSubmit={(e) => { e.preventDefault(); handleSend(); }}
-          className="flex gap-2 items-center"
+          className="flex gap-2 items-end"
         >
           <Button
             type="button"
@@ -1204,11 +1334,20 @@ export default function Chat() {
           >
             <Plus className={`w-5 h-5 transition-transform ${showAttach ? 'rotate-45' : ''}`} />
           </Button>
-          <Input
+          <textarea
+            ref={inputRef}
+            rows={1}
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              // Enter sends; Shift+Enter adds a line.
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                handleSend();
+              }
+            }}
             placeholder={photoPreview ? "Add a caption (optional)..." : "Type a message..."}
-            className="rounded-full bg-white border border-border shadow-lg h-12 px-6 focus-visible:ring-1 focus-visible:ring-primary"
+            className="flex-1 min-h-12 max-h-36 resize-none overflow-y-auto rounded-3xl bg-white border border-border shadow-lg px-5 py-3 text-sm leading-6 outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
             disabled={isPhotoProcessing}
             data-testid="input-chat"
           />

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
@@ -7,19 +7,33 @@ import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  ChevronRight, CheckCircle2, Lock, Play, ArrowLeft, Loader2, AlertCircle,
+  ChevronRight, CheckCircle2, Lock, Play, ArrowLeft, Loader2, AlertCircle, Copy,
 } from "lucide-react";
-import JaeAvatar from "@assets/file_000000006e04620e9931a4040836810b_1771384491714.png";
+import { BillingIntervalToggle, type BillingInterval } from "@/components/BillingIntervalToggle";
+import { RebuildPurchaseCard } from "@/components/RebuildPurchaseCard";
+import { GraduateRateNote } from "@/components/GraduateRateNote";
+import JaeAvatar from "@assets/jai-avatar.png";
+import { renderInlineMarkdown } from "@/lib/inlineMarkdown";
+import { SyncedVideoPlayer } from "@/components/SyncedVideoPlayer";
 import {
   REBUILD_INSTANCES,
+  REBUILD_AUDIO_SYNC,
+  REBUILD_OVERVIEW_VIDEO_URL,
+  REBUILD_OVERVIEW_AUDIO_URL,
   DAY7_STAGES,
   JORDAN_CHAPTERS,
   jordanText,
   WELCOME_BACK_GAP_HOURS,
   SUBSCRIPTION_NUDGE_INSTANCES,
-  REBUILD_OVERVIEW_VIDEO_URL,
   type CharacterTrack,
+  type RebuildAudioSync,
 } from "@/content/rebuildContent";
+import {
+  restoreDay7Progress,
+  buildDay7Plan,
+  day7PlanToText,
+  type Day7PlanItem,
+} from "@shared/rebuildDay7";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -32,6 +46,7 @@ type Phase =
   | "day6-character"
   | "day6-chapters"
   | "day7-stages"
+  | "day7-plan"
   | "complete";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -49,6 +64,16 @@ function instanceHasGap(lastActivityAt: string | null): boolean {
   return gapMs > WELCOME_BACK_GAP_HOURS * 60 * 60 * 1000;
 }
 
+// "Opens in 6h" / "Opens in 20m" / "Opens soon" for a still-locked day's card.
+function formatUnlockWait(unlocksAt: string): string {
+  const ms = new Date(unlocksAt).getTime() - Date.now();
+  if (ms <= 0) return "Opens soon";
+  const hours = Math.ceil(ms / (60 * 60 * 1000));
+  if (hours >= 1) return `Opens in ${hours}h`;
+  const minutes = Math.max(1, Math.ceil(ms / (60 * 1000)));
+  return `Opens in ${minutes}m`;
+}
+
 function injectMemory(question: string, priorMemory: Record<string, any>): string {
   return question
     .replace("{day1Why}", priorMemory.whyStatement ?? "your stated why")
@@ -58,47 +83,44 @@ function injectMemory(question: string, priorMemory: Record<string, any>): strin
     .replace("{day5Action}", priorMemory.committed24hrStep ?? "the action you named");
 }
 
-// ─── Video Player ─────────────────────────────────────────────────────────────
+// ─── Overview video (single video + single combined narration track) ──────────
 
-function VideoPlayer({ url, onReady, ctaLabel = "Skip to Jai conversation" }: { url: string; onReady?: () => void; ctaLabel?: string }) {
-  const isPlaceholder = url.startsWith("PLACEHOLDER");
+function OverviewVideo() {
+  const isPlaceholder = REBUILD_OVERVIEW_VIDEO_URL.startsWith("PLACEHOLDER");
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const [started, setStarted] = useState(false);
 
   if (isPlaceholder) {
     return (
-      <div className="w-full aspect-video bg-[#1a3a2a] rounded-2xl flex flex-col items-center justify-center gap-4 text-white">
-        <Play className="w-12 h-12 text-[#c8a84b] opacity-80" />
-        <p className="text-sm text-stone-300 text-center px-6">
-          Video coming soon — slide deck is being recorded.
-        </p>
-        {onReady && (
-          <Button
-            variant="outline"
-            className="text-white border-white/30 hover:bg-white/10 mt-2"
-            onClick={onReady}
-          >
-            {ctaLabel}
-          </Button>
-        )}
+      <div className="w-full aspect-video bg-[#1a3a2a] rounded-2xl flex flex-col items-center justify-center gap-3 text-white">
+        <Play className="w-10 h-10 text-[#c8a84b] opacity-80" />
+        <p className="text-sm text-stone-300 text-center px-6">Overview video coming soon.</p>
       </div>
     );
   }
 
-  // YouTube embed — extract video ID from URL if full URL passed
-  const embedUrl = url.includes("youtube.com/watch")
-    ? url.replace("watch?v=", "embed/")
-    : url.includes("youtu.be/")
-    ? url.replace("youtu.be/", "www.youtube.com/embed/")
-    : url;
+  function handleStart() {
+    setStarted(true);
+    videoRef.current?.play().catch(() => {});
+    audioRef.current?.play().catch(() => {});
+  }
 
   return (
-    <div className="w-full aspect-video rounded-2xl overflow-hidden shadow-lg">
-      <iframe
-        src={embedUrl}
-        className="w-full h-full"
-        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-        allowFullScreen
-        title="Day video"
-      />
+    <div className="w-full aspect-video rounded-2xl overflow-hidden shadow-lg relative bg-black">
+      <video ref={videoRef} src={REBUILD_OVERVIEW_VIDEO_URL} muted playsInline controls={started} className="w-full h-full object-contain" />
+      <audio ref={audioRef} src={REBUILD_OVERVIEW_AUDIO_URL} />
+      {!started && (
+        <button
+          onClick={handleStart}
+          className="absolute inset-0 flex items-center justify-center bg-black/40 hover:bg-black/30 transition-colors text-white"
+          aria-label="Play overview video"
+        >
+          <span className="w-16 h-16 rounded-full bg-white/20 backdrop-blur flex items-center justify-center">
+            <Play className="w-8 h-8 ml-1" fill="currentColor" />
+          </span>
+        </button>
+      )}
     </div>
   );
 }
@@ -110,8 +132,54 @@ function JaeBubble({ text }: { text: string }) {
     <div className="flex gap-3 items-start">
       <img src={JaeAvatar} className="w-9 h-9 rounded-full object-cover border-2 border-white shadow shrink-0" alt="Jai" />
       <div className="bg-white rounded-2xl rounded-tl-sm p-4 border border-border/40 shadow-sm flex-1">
-        <p className="text-sm text-foreground leading-relaxed">{text}</p>
+        <p className="text-sm text-foreground leading-relaxed">{renderInlineMarkdown(text)}</p>
       </div>
+    </div>
+  );
+}
+
+// ─── Day 7 one-page plan ──────────────────────────────────────────────────────
+
+function Day7Plan({ items }: { items: Day7PlanItem[] }) {
+  const [copied, setCopied] = useState(false);
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(day7PlanToText(items));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    } catch {
+      // Clipboard can be blocked (older browsers, some in-app webviews); the plan stays on screen.
+    }
+  }
+
+  return (
+    <div className="space-y-4" data-testid="day7-plan">
+      <div className="text-center space-y-1">
+        <h2 className="font-serif text-xl font-bold text-foreground">Your one-page plan</h2>
+        <p className="text-sm text-muted-foreground">Everything you built today, in your own words.</p>
+      </div>
+      {items.length === 0 ? (
+        <p className="text-sm text-muted-foreground text-center">We couldn't find your Day 7 answers.</p>
+      ) : (
+        <div className="bg-white rounded-2xl p-5 border border-border/40 shadow-sm space-y-4">
+          {items.map((item) => (
+            <div key={item.stageNumber} className="space-y-1" data-testid={`day7-plan-item-${item.stageNumber}`}>
+              <p className="text-xs font-bold text-primary uppercase tracking-wider">{item.label}</p>
+              <p className="text-sm text-foreground leading-relaxed whitespace-pre-line">{item.answer}</p>
+              {item.earlier && (
+                <p className="text-xs text-muted-foreground leading-relaxed">Earlier this week: {item.earlier}</p>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {items.length > 0 && (
+        <Button variant="outline" className="w-full rounded-xl h-11" onClick={handleCopy} data-testid="day7-plan-copy">
+          <Copy className="w-4 h-4 mr-2" />
+          {copied ? "Copied" : "Copy my plan"}
+        </Button>
+      )}
     </div>
   );
 }
@@ -123,11 +191,26 @@ export default function SevenDayRebuild() {
   const [, setLocation] = useLocation();
   const queryClient = useQueryClient();
 
+  // Returning from Stripe checkout: the webhook may land a few seconds after
+  // the redirect, so poll briefly until the purchase shows up.
+  const [returnedFromPurchase] = useState(() => new URLSearchParams(window.location.search).get("purchased") === "1");
+  const [purchasePollExpired, setPurchasePollExpired] = useState(false);
+  useEffect(() => {
+    if (!returnedFromPurchase) return;
+    const t = setTimeout(() => setPurchasePollExpired(true), 60_000);
+    return () => clearTimeout(t);
+  }, [returnedFromPurchase]);
+
   const { data: rebuildData, isLoading } = useQuery({
     queryKey: ["rebuild", userId],
     queryFn: () => api.getRebuild(userId!),
     enabled: !!userId,
+    refetchInterval: (query) =>
+      returnedFromPurchase && !purchasePollExpired && !query.state.data?.hasPaidRebuild ? 2000 : false,
   });
+  const hasPaidRebuild = !!rebuildData?.hasPaidRebuild;
+  const confirmingPurchase = returnedFromPurchase && !purchasePollExpired && !hasPaidRebuild;
+  const purchaseNotYetConfirmed = returnedFromPurchase && purchasePollExpired && !hasPaidRebuild;
 
   const [view, setView] = useState<View>("overview");
   const [currentInstanceNum, setCurrentInstanceNum] = useState<number | null>(null);
@@ -152,6 +235,10 @@ export default function SevenDayRebuild() {
   // Memory accumulator (filled as user answers, sent on complete)
   const [memoryData, setMemoryData] = useState<Record<string, any>>({});
 
+  // Billing period for the post-Rebuild subscribe CTA
+  const [billingInterval, setBillingInterval] = useState<BillingInterval>("month");
+  const { data: stripeConfig } = useQuery({ queryKey: ["stripe-config"], queryFn: () => api.getStripeConfig() });
+
   const instances: any[] = rebuildData?.instances ?? [];
   const lastActivityAt = rebuildData?.lastRebuildActivityAt ?? null;
   const currentConfig = REBUILD_INSTANCES.find((c) => c.instanceNumber === currentInstanceNum);
@@ -166,7 +253,7 @@ export default function SevenDayRebuild() {
 
   function enterInstance(n: number) {
     const inst = instances.find((i) => i.instanceNumber === n);
-    if (!inst || inst.status === "locked") return;
+    if (!hasPaidRebuild || !inst || inst.status === "locked") return;
 
     setCurrentInstanceNum(n);
     setView("instance");
@@ -177,6 +264,7 @@ export default function SevenDayRebuild() {
     setChapterJaeReplies([]);
     setDay7StageIndex(0);
     setDay7Memory({});
+    setDay7StagesCompleted({});
     setMemoryData({});
 
     // Determine starting phase
@@ -189,11 +277,14 @@ export default function SevenDayRebuild() {
       setPhase("video");
     }
 
-    // Restore Day 7 stage progress
-    if (n === 7 && inst.day7Stages) {
-      setDay7StagesCompleted(inst.day7Stages);
-      const nextStage = DAY7_STAGES.findIndex((s) => !inst.day7Stages[s.stageNumber]);
-      setDay7StageIndex(nextStage >= 0 ? nextStage : DAY7_STAGES.length);
+    // Restore Day 7 progress: saved stage answers AND which stages are done.
+    // Without the answers, the next save would overwrite the stages already finished.
+    if (n === 7) {
+      const restored = restoreDay7Progress(DAY7_STAGES, inst);
+      setDay7Memory(restored.day7Memory);
+      setDay7StagesCompleted(restored.stagesCompleted);
+      setDay7StageIndex(restored.nextStageIndex);
+      setMemoryData((inst.memoryData as Record<string, any>) ?? {});
     }
 
     // Restore Day 6 character track
@@ -241,10 +332,11 @@ export default function SevenDayRebuild() {
       await api.rebuildComplete(userId, currentInstanceNum!, { memoryData: finalMemory });
       queryClient.invalidateQueries({ queryKey: ["rebuild", userId] });
 
-      // [FLAGGED] Subscription paywall appears immediately after Day 7 closing message.
-      // Default: set view to "subscription" after Day 7. Move this block to change placement.
+      // [FLAGGED] After Day 7 the buyer sees their one-page plan first, then
+      // "Continue" opens the subscription screen. Move setView("subscription")
+      // (in the day7-plan phase below) to change placement.
       if (currentInstanceNum === 7) {
-        setView("subscription");
+        setPhase("day7-plan");
       } else {
         setPhase("complete");
       }
@@ -410,12 +502,16 @@ export default function SevenDayRebuild() {
               Subscribe to keep growing. Cancel anytime.
             </p>
           </div>
+          <GraduateRateNote className="w-full" />
+          {stripeConfig?.annualAvailable && (
+            <BillingIntervalToggle value={billingInterval} onChange={setBillingInterval} className="w-full" />
+          )}
           <Button
             className="w-full rounded-full h-12 text-base font-bold"
             style={{ background: "linear-gradient(180deg, #F5D060 0%, #E8B828 100%)", color: "#1a1a1a" }}
             onClick={async () => {
               try {
-                const { url } = await api.createStripeCheckout(userId!);
+                const { url } = await api.createStripeCheckout(userId!, billingInterval);
                 if (url) window.location.href = url;
               } catch {
                 setLocation("/profile");
@@ -450,11 +546,28 @@ export default function SevenDayRebuild() {
             </div>
           </div>
 
-          {/* Program overview animation */}
-          <div className="space-y-2">
-            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Program Overview</p>
-            <VideoPlayer url={REBUILD_OVERVIEW_VIDEO_URL} />
-          </div>
+          {/* Overview video — shown before the program has been started, and to anyone who hasn't bought it */}
+          {(!hasPaidRebuild || !instances.some((i) => i.status !== "locked")) && (
+            <OverviewVideo />
+          )}
+
+          {purchaseNotYetConfirmed && (
+            <div className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-200" data-testid="rebuild-purchase-delayed">
+              <AlertCircle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+              <p className="text-xs text-amber-700">
+                We haven't received confirmation from Stripe yet. If you were charged, please don't buy again.
+                Refresh in a minute, or email support@mustardseeddap.com and we'll sort it out.
+              </p>
+            </div>
+          )}
+
+          {!hasPaidRebuild && (
+            <RebuildPurchaseCard
+              userId={userId!}
+              purchaseAvailable={!!stripeConfig?.rebuildPurchaseAvailable}
+              confirming={confirmingPurchase}
+            />
+          )}
 
           {/* Day 5 follow-up prompt if pending */}
           {(() => {
@@ -488,10 +601,12 @@ export default function SevenDayRebuild() {
           <div className="space-y-3">
             {REBUILD_INSTANCES.map((config) => {
               const inst = instances.find((i) => i.instanceNumber === config.instanceNumber);
-              const status: string = inst?.status ?? "locked";
+              const status: string = hasPaidRebuild ? (inst?.status ?? "locked") : "locked";
               const isLocked = status === "locked";
               const isComplete = status === "completed";
               const isActive = status === "unlocked" || status === "in_progress";
+              const waitingOnTimer = isLocked && rebuildData?.locked?.instanceNumber === config.instanceNumber && !!rebuildData?.unlocksAt;
+              const statusLabel = waitingOnTimer ? formatUnlockWait(rebuildData!.unlocksAt!) : STATUS_LABEL[status];
 
               return (
                 <motion.button
@@ -527,7 +642,7 @@ export default function SevenDayRebuild() {
                       <span className={`text-xs font-medium ${
                         isComplete ? "text-primary" : isActive ? "text-[#8a6f1f]" : "text-muted-foreground"
                       }`}>
-                        {STATUS_LABEL[status]}
+                        {statusLabel}
                       </span>
                       {isLocked && <Lock className="w-3.5 h-3.5 text-muted-foreground" />}
                       {!isLocked && <ChevronRight className="w-4 h-4 text-muted-foreground" />}
@@ -548,6 +663,10 @@ export default function SevenDayRebuild() {
   const isCourage = currentConfig.type === "courage";
   const isPractice = currentConfig.type === "practice";
   const isIntegration = currentConfig.type === "integration";
+
+  const day7PlanItems = isIntegration
+    ? buildDay7Plan(DAY7_STAGES, day7Memory, priorMemory)
+    : [];
 
   const allAnswered = currentConfig.questions.slice(0, 3).every(
     (q) => (responses[q] ?? "").trim().length > 1
@@ -582,7 +701,15 @@ export default function SevenDayRebuild() {
             {phase === "welcome-back" && (
               <div className="space-y-5">
                 <JaeBubble text={`Welcome back — good to see you. You're picking up right where you left off, with ${currentConfig.title}. Life happens, and that's exactly what this is built for. No catching up to do, no penalty for the gap. Let's keep going.`} />
-                <Button className="w-full rounded-xl h-12" onClick={() => setPhase("video")}>
+                <Button
+                  className="w-full rounded-xl h-12"
+                  onClick={() => {
+                    // A finished day reopens on its done screen (Day 7: the plan), not a re-run
+                    // that would save over the answers already given.
+                    const inst = instances.find((i) => i.instanceNumber === currentInstanceNum);
+                    setPhase(inst?.status === "completed" ? "complete" : "video");
+                  }}
+                >
                   Continue <ChevronRight className="w-4 h-4 ml-1" />
                 </Button>
               </div>
@@ -592,9 +719,13 @@ export default function SevenDayRebuild() {
             {phase === "video" && (
               <div className="space-y-5">
                 <p className="text-sm text-muted-foreground">{currentConfig.subtitle}</p>
-                <VideoPlayer
+                <SyncedVideoPlayer
                   url={currentConfig.videoUrl}
+                  audioSync={currentConfig.videoHasEmbeddedAudio ? undefined : REBUILD_AUDIO_SYNC[currentConfig.instanceNumber]}
+                  hasEmbeddedAudio={currentConfig.videoHasEmbeddedAudio}
                   onReady={() => setPhase(isPractice ? "day6-character" : isIntegration ? "day7-stages" : "jai")}
+                  comingSoonText="Video coming soon — slide deck is being recorded."
+                  skipLabel="Skip to Jai conversation"
                 />
                 <Button
                   className="w-full rounded-xl h-12"
@@ -769,10 +900,9 @@ export default function SevenDayRebuild() {
             {phase === "day7-stages" && (() => {
               if (day7StageIndex >= DAY7_STAGES.length) {
                 return (
-                  <div className="space-y-5 text-center py-6">
+                  <div className="space-y-5 py-6">
                     <CheckCircle2 className="w-14 h-14 text-primary mx-auto" />
-                    <h2 className="font-serif text-xl font-bold">Your plan is built.</h2>
-                    <p className="text-sm text-muted-foreground leading-relaxed">Every stage complete. You have something concrete to carry forward.</p>
+                    <Day7Plan items={day7PlanItems} />
                     <Button className="w-full rounded-xl h-12" disabled={saving} onClick={() => handleComplete()}>
                       {saving ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
                       Finish the Rebuild <ChevronRight className="w-4 h-4 ml-1" />
@@ -840,8 +970,29 @@ export default function SevenDayRebuild() {
               );
             })()}
 
+            {/* ── Day 7: the one-page plan, right after the last stage ── */}
+            {phase === "day7-plan" && (
+              <div className="space-y-5 py-6">
+                <CheckCircle2 className="w-14 h-14 text-primary mx-auto" />
+                <Day7Plan items={day7PlanItems} />
+                <Button className="w-full rounded-xl h-12" onClick={() => setView("subscription")}>
+                  Continue <ChevronRight className="w-4 h-4 ml-1" />
+                </Button>
+              </div>
+            )}
+
+            {/* ── Day 7 revisited after finishing: show the plan again ── */}
+            {phase === "complete" && isIntegration && (
+              <div className="space-y-5 py-6">
+                <Day7Plan items={day7PlanItems} />
+                <Button className="w-full rounded-xl h-12" onClick={() => { setView("overview"); setCurrentInstanceNum(null); }}>
+                  Back to overview <ChevronRight className="w-4 h-4 ml-1" />
+                </Button>
+              </div>
+            )}
+
             {/* ── Instance complete ── */}
-            {phase === "complete" && (
+            {phase === "complete" && !isIntegration && (
               <div className="space-y-5 text-center py-6">
                 <CheckCircle2 className="w-14 h-14 text-primary mx-auto" />
                 <div className="space-y-2">
@@ -850,7 +1001,7 @@ export default function SevenDayRebuild() {
                 </div>
                 {currentInstanceNum! < REBUILD_INSTANCES.length && (
                   <p className="text-xs text-muted-foreground">
-                    Day {currentInstanceNum! + 1} is now unlocked.
+                    Day {currentInstanceNum! + 1} unlocks in 24 hours.
                   </p>
                 )}
                 <Button className="w-full rounded-xl h-12" onClick={() => { setView("overview"); setCurrentInstanceNum(null); }}>
