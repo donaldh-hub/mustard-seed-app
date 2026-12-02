@@ -58,6 +58,22 @@ const HEARTBEAT_CONTEXT: Record<RebuildInstanceType, string> = {
   integration: "Integration — applying all five Heartbeats to your own goal to produce a concrete plan.",
 };
 
+// ─── Core honesty rules (ported from the Grounding Journal's Pass 4/5) ──────
+// The Journal's full machinery (direct-question sub-calls, regex guards in
+// journalGuards.ts, per-answer invented-content scrubbing) is a much larger
+// port — this is the prompt-level subset safe to add here without that
+// supporting pipeline. If Rebuild needs the same heavier guarantees the
+// Journal has (an answered-question is never skipped, invented content is
+// mechanically stripped, not just prompted against), that's a follow-up,
+// not something folded in here.
+const CORE_HONESTY_RULES = `- If anything they wrote is a direct question to you, answer it plainly in the first sentence, before reflecting on anything else. Never leave a direct question unanswered.
+- Reflect only what they actually wrote. Never invent feelings, reasons, or facts they didn't give you.
+- Read negation carefully — "I'm not doing X" or "that's not it" means the opposite of X. Never reflect it as if they said X.
+- If their words are frustrated or angry at you or the app specifically (not just their goal), acknowledge that first, calmly and without being defensive, before anything else. Don't coach past it.
+- If an answer is thin or evasive ("not sure", "idk", one word), say so plainly and with grace — don't invent meaning behind it or treat it as a bad sign.
+- If you name a Heartbeat, use its exact full name once — never a shortened version, and never more than one Heartbeat in a single reply.
+- They may speak freely, including profanity. Never comment on, correct, or shame the language — respond to the meaning underneath it.`;
+
 // ─── Jordan's story context for Day 6 chapters ──────────────────────────────
 const JORDAN_CHAPTERS: Record<number, { summary: string; heartbeat: string }> = {
   1: {
@@ -235,6 +251,7 @@ Rules:
 - Reference something specific they said — don't be generic.
 - ${isFinalStage ? "End with something grounding — they just built something real." : "End with a one-line forward-pointing bridge to the next stage."}
 - Sound like a coach who has been with them all week, not a first session.
+${CORE_HONESTY_RULES}
 ${isFinalStage ? followUpBlock(7) : ""}
 
 Respond ONLY with valid JSON: { "reflection": "...", "followUpQuestion": null, "stageSynthesis": "..." }`;
@@ -271,6 +288,7 @@ Rules:
 - No multiple questions. One only.
 - No clinical language, no guru-speak.
 - Grace without excuses.
+${CORE_HONESTY_RULES}
 ${isCourage ? "- This Heartbeat is about doing, not just planning. Your reflection should honor both the naming AND gently hold space for the follow-up action." : ""}
 
 ${isCourage ? `After the reflection and question, add a short breadcrumb line (property: "breadcrumb") — something like: "What you're building here is worth continuing past this week. We'll talk about that soon — for now, just notice what you just did." Keep it warm, no price mention, no hard CTA.` : ""}

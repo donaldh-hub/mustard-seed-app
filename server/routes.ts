@@ -35,6 +35,7 @@ import { classifyMultipleActions, aggregateClassifications, computeWaterFromAP, 
 import { processRewardTransaction, REWARD_CONFIG, type RewardActionType, type RewardResult } from "./rewardEngine";
 import { analyzePhoto, type VisionAnalysisResult } from "./visionAnalysis";
 import { assessments, insertGoalSchema } from "@shared/schema";
+import { mergeRebuildMemory } from "@shared/rebuildDay7";
 import type { InsertAssessment, Assessment, Goal, RebuildInstance, Entry, User, SafetyThreadMessage, SafetyTier, GroundingJournalEntry } from "@shared/schema";
 import { deriveEffectiveState, isPremium, getSubscriptionBadge, getTrialDaysRemaining, getFeatureLimits, validateReceiptUpdate, computeStateTransition } from "./subscriptionEngine";
 import { getSubscriptionPeriodEnd, getInvoiceSubscriptionId } from "./stripeShapes";
@@ -4123,20 +4124,43 @@ export async function registerRoutes(
     return !!(user.hasPaidRebuild || user.hasCompletedRebuild);
   }
 
-  async function applyRebuildUnlockGate(userId: string, instances: RebuildInstance[]): Promise<RebuildInstance[]> {
+  // Pacing testers (same allowlist the Grounding Journal uses) skip the wait
+  // entirely — a locked instance unlocks the moment its predecessor is
+  // completed, no 24-hour delay. Mirrors isPacingTester's role in the
+  // Journal's own gate (journalPacing.ts / routes.ts canSkipWait).
+  function isRebuildPacingTester(email: string | null | undefined): boolean {
+    return isPacingTester(email, process.env.JOURNAL_PACING_SKIP_EMAILS);
+  }
+
+  async function applyRebuildUnlockGate(
+    userId: string,
+    instances: RebuildInstance[],
+    isTester: boolean
+  ): Promise<{ instances: RebuildInstance[]; locked: { instanceNumber: number } | null; unlocksAt: string | null }> {
     const byNumber = new Map(instances.map((i) => [i.instanceNumber, i]));
     const now = Date.now();
+    let locked: { instanceNumber: number } | null = null;
+    let unlocksAt: string | null = null;
     for (const instance of instances) {
       if (instance.status !== "locked") continue;
       const prev = byNumber.get(instance.instanceNumber - 1);
       if (!prev || prev.status !== "completed" || !prev.completedAt) continue;
-      const elapsedMs = now - new Date(prev.completedAt).getTime();
-      if (elapsedMs >= REBUILD_UNLOCK_HOURS * 60 * 60 * 1000) {
+      const opensAt = new Date(new Date(prev.completedAt).getTime() + REBUILD_UNLOCK_HOURS * 60 * 60 * 1000);
+      if (isTester || now >= opensAt.getTime()) {
         const updated = await storage.updateRebuildInstance(userId, instance.instanceNumber, { status: "unlocked" });
         if (updated) byNumber.set(instance.instanceNumber, updated);
+      } else if (locked === null) {
+        // First still-waiting instance only — later ones are waiting on this
+        // one, not on their own timer yet, so they get no timestamp.
+        locked = { instanceNumber: instance.instanceNumber };
+        unlocksAt = opensAt.toISOString();
       }
     }
-    return Array.from(byNumber.values()).sort((a, b) => a.instanceNumber - b.instanceNumber);
+    return {
+      instances: Array.from(byNumber.values()).sort((a, b) => a.instanceNumber - b.instanceNumber),
+      locked,
+      unlocksAt,
+    };
   }
 
   app.get("/api/users/:userId/rebuild", async (req, res) => {
@@ -4146,15 +4170,19 @@ export async function registerRoutes(
       if (!user) return res.status(404).json({ message: "User not found" });
 
       let instances = await storage.initRebuildInstances(userId, REBUILD_INSTANCE_COUNT);
-      instances = await applyRebuildUnlockGate(userId, instances);
+      const isTester = isRebuildPacingTester(user.email);
+      const gate = await applyRebuildUnlockGate(userId, instances, isTester);
       await storage.updateUser(userId, { lastRebuildActivityAt: new Date() } as any);
 
       return res.json({
-        instances,
+        instances: gate.instances,
         hasPaidRebuild: hasRebuildAccess(user),
         hasCompletedRebuild: (user as any).hasCompletedRebuild ?? false,
         lastRebuildActivityAt: (user as any).lastRebuildActivityAt ?? null,
         unlockHours: REBUILD_UNLOCK_HOURS,
+        locked: gate.locked,
+        unlocksAt: gate.unlocksAt,
+        canSkipWait: isTester,
       });
     } catch (err) {
       return res.status(500).json({ message: "Rebuild status error" });
@@ -4265,8 +4293,8 @@ export async function registerRoutes(
         const allDone = [0, 1, 2, 3, 4, 5].every((n) => (day7Stages as any)[n] === true);
         if (!allDone) {
           await storage.updateRebuildInstance(userId, instanceNumber, {
-            memoryData: memoryData ?? instance.memoryData,
-            day7Stages,
+            memoryData: mergeRebuildMemory(instanceNumber, instance.memoryData, memoryData),
+            day7Stages: { ...((instance.day7Stages as Record<string, any>) ?? {}), ...day7Stages },
           });
           return res.json({ completed: false, nextUnlocksAt: null });
         }
@@ -4275,7 +4303,7 @@ export async function registerRoutes(
       await storage.updateRebuildInstance(userId, instanceNumber, {
         status: "completed",
         completedAt: new Date(),
-        memoryData: memoryData ?? instance.memoryData,
+        memoryData: mergeRebuildMemory(instanceNumber, instance.memoryData, memoryData),
         day7Stages: day7Stages ?? instance.day7Stages,
       });
 
