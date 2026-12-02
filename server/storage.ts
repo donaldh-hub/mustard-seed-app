@@ -64,6 +64,7 @@ export interface IStorage {
   getLatestAssessment(userId: string): Promise<Assessment | undefined>;
   getAssessments(userId: string): Promise<Assessment[]>;
   createAssessment(data: InsertAssessment): Promise<Assessment>;
+  updateAssessment(id: string, data: Partial<Assessment>): Promise<Assessment | undefined>;
 
   getWeeklyReviewStatus(userId: string): Promise<{ pending: boolean; review?: WeeklyReview; daysSinceCycleStart?: number }>;
   getPendingWeeklyReview(userId: string): Promise<WeeklyReview | undefined>;
@@ -347,6 +348,11 @@ export class DatabaseStorage implements IStorage {
 
   async createAssessment(data: InsertAssessment): Promise<Assessment> {
     const [assessment] = await db.insert(assessments).values(data).returning();
+    return assessment;
+  }
+
+  async updateAssessment(id: string, data: Partial<Assessment>): Promise<Assessment | undefined> {
+    const [assessment] = await db.update(assessments).set(data).where(eq(assessments.id, id)).returning();
     return assessment;
   }
 

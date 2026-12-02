@@ -112,6 +112,11 @@ async function ensureSchema() {
       ALTER TABLE safety_events
         ADD COLUMN IF NOT EXISTS tier TEXT,
         ADD COLUMN IF NOT EXISTS outcome TEXT;
+      ALTER TABLE rebuild_instances
+        ADD COLUMN IF NOT EXISTS session_state JSONB NOT NULL DEFAULT '{}'::jsonb;
+      ALTER TABLE assessments
+        ADD COLUMN IF NOT EXISTS goal_statement TEXT,
+        ADD COLUMN IF NOT EXISTS walkthrough_viewed_at TIMESTAMP;
     `);
     console.log("[schema] auto-migration complete");
   } catch (err) {

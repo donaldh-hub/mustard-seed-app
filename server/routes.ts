@@ -10,7 +10,7 @@ import { generateJournalReflection, generateFollowUpAck, FOLLOW_UP_ACK_FALLBACK,
 import { flaggedResponses } from "./journalGuards";
 // The prompt label a one-line Grounding Statement is saved under.
 const STATEMENT_PROMPT = "Your Grounding Statement";
-import { generateRebuildReflection, type RebuildInstanceType } from "./jaeRebuild";
+import { generateRebuildReflection, generateDay1WhyBridge, type RebuildInstanceType } from "./jaeRebuild";
 import { evaluateMessage, evaluateSafetyReply } from "./trustSafety";
 import { plantGoal } from "./goalPlanting";
 import { handleGoalSetupTurn, shouldOfferGoalSetup, startGoalSetup, pendingSetupForChat, plantFromChat, fixGoalFromChat } from "./goalSetup";
@@ -36,6 +36,7 @@ import { processRewardTransaction, REWARD_CONFIG, type RewardActionType, type Re
 import { analyzePhoto, type VisionAnalysisResult } from "./visionAnalysis";
 import { assessments, insertGoalSchema } from "@shared/schema";
 import { mergeRebuildMemory } from "@shared/rebuildDay7";
+import { mergeSessionState, isDayFullyDone, carriedStepFromPreviousDay, needsWhatGotInTheWay, type RebuildSessionState } from "@shared/rebuildSession";
 import type { InsertAssessment, Assessment, Goal, RebuildInstance, Entry, User, SafetyThreadMessage, SafetyTier, GroundingJournalEntry } from "@shared/schema";
 import { deriveEffectiveState, isPremium, getSubscriptionBadge, getTrialDaysRemaining, getFeatureLimits, validateReceiptUpdate, computeStateTransition } from "./subscriptionEngine";
 import { getSubscriptionPeriodEnd, getInvoiceSubscriptionId } from "./stripeShapes";
@@ -3584,6 +3585,25 @@ export async function registerRoutes(
 
   // Mirror a journal session to `entries` so Calendar/Memory Bank shows it —
   // the journal has its own table, but Calendar only reads from `entries`.
+  // 7-Day Rebuild has its own table (rebuild_instances), but Calendar/Memory
+  // only reads from `entries` — same reasoning as mirrorJournalToCalendar below.
+  async function mirrorRebuildToCalendar(
+    userId: string, instanceNumber: number, session: "morning" | "afternoon",
+    reflection: string | undefined, localDate: string | undefined, step?: string | null,
+  ) {
+    try {
+      await storage.createEntry({
+        userId,
+        goalId: null,
+        date: localDate || todayStr(),
+        summary: `7-Day Rebuild — Day ${instanceNumber} ${session === "morning" ? "Morning" : "Afternoon"}${reflection ? `: ${reflection.slice(0, 160)}` : ""}${step ? ` · Next step: ${step}` : ""}`,
+        mood: "neutral",
+      });
+    } catch (calErr) {
+      console.error("[REBUILD] calendar_entry_error:", (calErr as Error).message);
+    }
+  }
+
   async function mirrorJournalToCalendar(userId: string, dayNumber: number, session: string, keyTheme: string | null | undefined, localDate: string | undefined, nextStep?: string | null) {
     const sessionLabel = session === "morning" ? "Morning" : session === "evening" ? "Evening" : "Grounding Statement";
     try {
@@ -4194,12 +4214,16 @@ export async function registerRoutes(
     try {
       const userId = req.params.userId;
       const instanceNumber = parseInt(req.params.n);
-      const { prompts, characterTrack, chapterNumber, stageNumber, day7GoalPlan } = req.body as {
+      const { prompts, characterTrack, chapterNumber, stageNumber, day7GoalPlan, session, morningStep, stepStatus, whatGotInTheWay } = req.body as {
         prompts: { prompt: string; response: string }[];
         characterTrack?: "male" | "female" | "neutral";
         chapterNumber?: number;
         stageNumber?: number;
         day7GoalPlan?: Record<string, any>;
+        session?: "morning" | "afternoon";
+        morningStep?: string;
+        stepStatus?: "yes" | "partly" | "not_yet";
+        whatGotInTheWay?: string;
       };
 
       const user = await storage.getUser(userId);
@@ -4236,6 +4260,12 @@ export async function registerRoutes(
       allInstances
         .filter((i) => i.instanceNumber < instanceNumber && i.status === "completed")
         .forEach((i) => Object.assign(priorMemory, i.memoryData ?? {}));
+      // Same-day carry: this instance's own already-saved memoryData (e.g. the
+      // morning session's answers, or Day 1's just-confirmed Why Statement)
+      // must reach this same instance's afternoon call — the filter above
+      // only ever looks at EARLIER instances, so instance N can't see its own
+      // data through it.
+      Object.assign(priorMemory, instance.memoryData ?? {});
       // Rebuild Day 1 picks up where the Grounding Journal left off.
       if (instanceNumber === 1) {
         const journal = await storage.getGroundingJournalEntries(userId);
@@ -4245,12 +4275,30 @@ export async function registerRoutes(
         if (lastStep) priorMemory["Last small step from the Grounding Journal"] = lastStep;
       }
 
+      // Assessment context + the confirmed Day 1 goal/why, so Jai's reply
+      // connects to the user's actual stake, not just today's isolated answer.
+      const latestAssessment = await storage.getLatestAssessment(userId);
+      const weakestHeartbeat = latestAssessment?.weakestHeartbeat || undefined;
+      const weakestScore = weakestHeartbeat
+        ? (latestAssessment?.heartbeatScores as Record<string, number> | undefined)?.[weakestHeartbeat]
+        : undefined;
+      const savedGoal = priorMemory.goalStatement as string | undefined;
+      const savedWhy = (priorMemory.confirmedWhyStatement || priorMemory.whyStatement) as string | undefined;
+
       const jaeResponse = await generateRebuildReflection({
         userName: user.name || "friend",
         instanceNumber,
         instanceType: TYPE_MAP[instanceNumber],
         prompts,
         priorMemory,
+        weakestHeartbeat,
+        weakestScore,
+        savedGoal,
+        savedWhy,
+        session,
+        morningStep,
+        stepStatus,
+        whatGotInTheWay,
         characterTrack,
         chapterNumber,
         stageNumber,
@@ -4274,9 +4322,15 @@ export async function registerRoutes(
     try {
       const userId = req.params.userId;
       const instanceNumber = parseInt(req.params.n);
-      const { memoryData, day7Stages } = req.body as {
+      const { memoryData, day7Stages, session, sessionReflection, sessionStep, stepStatus, whatGotInTheWay, localDate } = req.body as {
         memoryData?: Record<string, any>;
         day7Stages?: Record<string, any>;
+        session?: "morning" | "afternoon";
+        sessionReflection?: string;
+        sessionStep?: string;
+        stepStatus?: "yes" | "partly" | "not_yet";
+        whatGotInTheWay?: string;
+        localDate?: string;
       };
 
       const user = await storage.getUser(userId);
@@ -4287,6 +4341,40 @@ export async function registerRoutes(
 
       const instance = await storage.getRebuildInstance(userId, instanceNumber);
       if (!instance) return res.status(404).json({ message: "Instance not found" });
+
+      // Days 1-5, morning/afternoon split: a day only completes (and the 24h
+      // gate only starts) once BOTH sessions are done. memoryData here merges
+      // (never replaces) so the afternoon's save can't wipe the morning's.
+      if (session && instanceNumber >= 1 && instanceNumber <= 5) {
+        const prevState = (instance.sessionState as RebuildSessionState) ?? {};
+        const update: Partial<RebuildSessionState> =
+          session === "morning"
+            ? { morningDone: true, morningStep: sessionStep }
+            : { afternoonDone: true, stepStatus, whatGotInTheWay, afternoonStep: sessionStep };
+        const newState = mergeSessionState(prevState, update);
+        const dayDone = isDayFullyDone(newState);
+
+        await storage.updateRebuildInstance(userId, instanceNumber, {
+          memoryData: { ...((instance.memoryData as Record<string, any>) ?? {}), ...(memoryData ?? {}) },
+          sessionState: newState,
+          status: dayDone ? "completed" : instance.status === "unlocked" ? "in_progress" : instance.status,
+          completedAt: dayDone ? new Date() : instance.completedAt,
+        });
+
+        if (dayDone && instanceNumber === REBUILD_INSTANCE_COUNT) {
+          await storage.updateUser(userId, { hasCompletedRebuild: true } as any);
+        }
+
+        await mirrorRebuildToCalendar(userId, instanceNumber, session, sessionReflection, localDate, sessionStep);
+
+        return res.json({
+          completed: dayDone,
+          sessionState: newState,
+          nextUnlocksAt: dayDone && instanceNumber < REBUILD_INSTANCE_COUNT
+            ? new Date(Date.now() + REBUILD_UNLOCK_HOURS * 60 * 60 * 1000).toISOString()
+            : null,
+        });
+      }
 
       // Day 7 intermediate stage save: only complete when all 6 stages (0–5) are present
       if (instanceNumber === 7 && day7Stages) {
@@ -4339,6 +4427,75 @@ export async function registerRoutes(
       return res.json({ instance: updated });
     } catch (err) {
       return res.status(500).json({ message: "Follow-up update error" });
+    }
+  });
+
+  // POST day1 why-bridge draft — generates (does not save) one combined Why
+  // Statement from Day 1's three answers + the user's assessment focus.
+  app.post("/api/users/:userId/rebuild/1/why-bridge", async (req, res) => {
+    try {
+      const { userId } = req.params;
+      const { goalStatement, whyStatement, identityStatement } = req.body as {
+        goalStatement: string; whyStatement: string; identityStatement: string;
+      };
+      const user = await storage.getUser(userId);
+      if (!user) return res.status(404).json({ message: "User not found" });
+      const latestAssessment = await storage.getLatestAssessment(userId);
+      const weakestHeartbeat = latestAssessment?.weakestHeartbeat || undefined;
+      const weakestScore = weakestHeartbeat
+        ? (latestAssessment?.heartbeatScores as Record<string, number> | undefined)?.[weakestHeartbeat]
+        : undefined;
+      const result = await generateDay1WhyBridge({
+        userName: user.name || "friend",
+        goalStatement: goalStatement || "",
+        whyStatement: whyStatement || "",
+        identityStatement: identityStatement || "",
+        weakestHeartbeat,
+        weakestScore,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      console.error("[REBUILD] why-bridge error:", err?.message);
+      return res.status(500).json({ message: "Why-bridge error" });
+    }
+  });
+
+  // PATCH day1 why-bridge confirm — saves the user's confirmed/edited Why
+  // Statement, which every later day and Home read from priorMemory.
+  app.patch("/api/users/:userId/rebuild/1/why-bridge", async (req, res) => {
+    try {
+      const { userId } = req.params;
+      const { confirmedWhyStatement } = req.body as { confirmedWhyStatement: string };
+      if (!confirmedWhyStatement || !confirmedWhyStatement.trim()) {
+        return res.status(400).json({ message: "confirmedWhyStatement is required" });
+      }
+      const instance = await storage.getRebuildInstance(userId, 1);
+      if (!instance) return res.status(404).json({ message: "Instance 1 not found" });
+      const updated = await storage.updateRebuildInstance(userId, 1, {
+        memoryData: { ...(instance.memoryData as any ?? {}), confirmedWhyStatement: confirmedWhyStatement.trim() },
+      });
+      return res.json({ instance: updated });
+    } catch (err) {
+      return res.status(500).json({ message: "Why-bridge save error" });
+    }
+  });
+
+  // POST assessment results-walkthrough save — the goal statement from "What
+  // are you working toward?" and the fact the walkthrough was viewed.
+  app.post("/api/users/:userId/assessment/walkthrough", async (req, res) => {
+    try {
+      const { userId } = req.params;
+      const { goalStatement } = req.body as { goalStatement?: string };
+      const latest = await storage.getLatestAssessment(userId);
+      if (!latest) return res.status(404).json({ message: "No assessment found" });
+      const updated = await storage.updateAssessment(latest.id, {
+        goalStatement: goalStatement?.trim() || latest.goalStatement || null,
+        walkthroughViewedAt: new Date(),
+      } as any);
+      return res.json({ assessment: updated });
+    } catch (err: any) {
+      console.error("[ASSESSMENT] walkthrough save error:", err?.message);
+      return res.status(500).json({ message: "Walkthrough save error" });
     }
   });
 
