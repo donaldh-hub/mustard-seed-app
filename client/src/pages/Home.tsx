@@ -117,6 +117,7 @@ export default function Home() {
     if (!userId) setLocation("/");
   }, [userId]);
 
+  const { data: stripeConfig } = useQuery({ queryKey: ["stripe-config"], queryFn: () => api.getStripeConfig() });
   const { data: user } = useQuery({
     queryKey: ["user", userId],
     queryFn: () => api.getUser(userId!),
@@ -344,7 +345,9 @@ export default function Home() {
                       <>
                         <p className="text-sm font-semibold text-indigo-900">Start Your 7-Day Rebuild</p>
                         <p className="text-xs text-indigo-700/70 mt-0.5">
-                          {formatUsd(PRICING.rebuildProgramCents)} one time. Graduates get Premium for {formatUsd(PRICING.rebuildGradMonthlyCents)}/mo.
+                          {stripeConfig?.rebuildPurchaseAvailable
+                            ? `${formatUsd(PRICING.rebuildProgramCents)} one time. Graduates get Premium for ${formatUsd(PRICING.rebuildGradMonthlyCents)}/mo.`
+                            : "Opens for purchase soon."}
                         </p>
                       </>
                     ) : (

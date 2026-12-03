@@ -3317,11 +3317,17 @@ export async function registerRoutes(
   // GET /api/stripe/config
   //   Returns { configured: boolean } so the frontend can show/hide the upgrade CTA gracefully.
 
+  // Sales switch for the paid 7-Day Rebuild. Closed unless REBUILD_SALES_OPEN is
+  // exactly "true", even when the Stripe price is configured. While closed, the
+  // Rebuild shows "opens for purchase soon" and checkout is refused. People who
+  // already have access (paid, graduated or admin-granted) keep it.
+  const rebuildSalesOpen = () => process.env.REBUILD_SALES_OPEN === "true";
+
   app.get("/api/stripe/config", (_req, res) => {
     const configured = !!(process.env.STRIPE_SECRET_KEY && process.env.STRIPE_PRICE_ID);
     // Annual needs both prices so graduates never fall back to the standard annual price.
     const annualAvailable = configured && !!process.env.STRIPE_PRICE_ID_ANNUAL && !!process.env.STRIPE_PRICE_ID_REBUILD_ANNUAL;
-    const rebuildPurchaseAvailable = !!(process.env.STRIPE_SECRET_KEY && process.env.STRIPE_PRICE_ID_REBUILD_PROGRAM);
+    const rebuildPurchaseAvailable = rebuildSalesOpen() && !!(process.env.STRIPE_SECRET_KEY && process.env.STRIPE_PRICE_ID_REBUILD_PROGRAM);
     return res.json({ configured, annualAvailable, rebuildPurchaseAvailable });
   });
 
@@ -3331,6 +3337,13 @@ export async function registerRoutes(
     const userId = req.params.userId;
     const stripeKey = process.env.STRIPE_SECRET_KEY;
     const rebuildProgramPriceId = process.env.STRIPE_PRICE_ID_REBUILD_PROGRAM;
+
+    if (!rebuildSalesOpen()) {
+      return res.status(503).json({
+        message: "The 7-Day Rebuild opens for purchase soon. Please check back shortly.",
+        salesClosed: true,
+      });
+    }
 
     if (!stripeKey || !rebuildProgramPriceId) {
       console.warn("[CONFIG_WARNING] Rebuild checkout requested but STRIPE_SECRET_KEY or STRIPE_PRICE_ID_REBUILD_PROGRAM is not set.");

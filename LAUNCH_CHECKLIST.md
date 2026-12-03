@@ -45,6 +45,7 @@ setting is read.
 | `STRIPE_PRICE_ID_REBUILD` | checkout | Live Rebuild-graduate price ID. **Required**: without it, graduates can't subscribe (they never fall back to $17.99). |
 | `STRIPE_PRICE_ID_ANNUAL` | checkout, `/api/stripe/config` | Live $179.90/yr price ID. The annual toggle stays hidden until this **and** `STRIPE_PRICE_ID_REBUILD_ANNUAL` are set. |
 | `STRIPE_PRICE_ID_REBUILD_PROGRAM` | Rebuild checkout, `/api/stripe/config` | Live **$39.99 one-time** Rebuild price ID. Must match `PRICING.rebuildProgramCents`; the server logs a `[CONFIG_WARNING]` at startup if it doesn't. Until set, the Rebuild shows "opens for purchase soon" and nobody can start it (except admin grants). |
+| `REBUILD_SALES_OPEN` | Rebuild checkout, `/api/stripe/config` | Sales switch for the Rebuild. Must be exactly `true` to sell it; anything else (or unset) keeps it at "opens for purchase soon" and refuses checkout, even with the price ID set. Existing buyers keep access. |
 | `STRIPE_PRICE_ID_REBUILD_ANNUAL` | checkout, `/api/stripe/config` | Live $159.90/yr Rebuild price ID. Required for the annual toggle to appear. |
 | `STRIPE_WEBHOOK_SECRET` | `/api/stripe/webhook` | From the **live** webhook endpoint (`whsec_...`). Without it, subscriptions never activate. |
 | `APP_BASE_URL` | checkout/portal return URLs | e.g. `https://mustardseeddap.com`. Falls back to the request host. |
